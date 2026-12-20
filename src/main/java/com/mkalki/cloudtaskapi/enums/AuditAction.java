@@ -9,5 +9,6 @@ public enum AuditAction {
     TASK_UPDATED,
     TASK_DELETED,
     JOB_SUBMITTED,
-    JOB_CANCELLED
+    JOB_CANCELLED,
+    ADMIN_WORKERS_VIEWED
 }

@@ -431,7 +431,7 @@ One codebase and one Docker image run in three roles, selected with Spring profi
 |---|---|
 | `api` | REST API (auth, tasks, jobs) |
 | `scheduler` | Releases due jobs to the Redis ready queue and rebuilds the queues from PostgreSQL (F2) |
-| `worker` | Claims jobs from Redis and runs them (F3a) |
+| `worker` | Claims jobs from Redis and runs them (F3a). Compose runs it as its own service (F3c) |
 
 With no profile set, the app runs as `api,scheduler` (`spring.profiles.default`), so the current deploy and tests behave as before. To pick roles explicitly:
 
@@ -553,6 +553,16 @@ Job settings (defaults shown):
 | `cloudtask.jobs.max-schedule-ahead-days` | `365` | Furthest in the future a job may be scheduled |
 | `cloudtask.request-size.rules[n].method` / `.path` / `.max-size` | `POST` `/api/v1/jobs` `72KB` | Largest request body per path. Bodies above it get `413` before they are parsed. Setting any rule replaces the default list |
 
+### Admin Endpoints
+
+`ROLE_ADMIN` only. No token returns `401`, a normal user `403`. Every call is written to `audit_logs`.
+
+| **Method** | **Endpoint** | **Description** |
+|---|---|---|
+| GET | `/admin/workers` | Live workers (id, `startedAt`, `runningJobs`, `concurrency`, `lastHeartbeatAt`), oldest start first. `runningJobs` is the count at the worker's last heartbeat, so it can be a few seconds old |
+
+The admin role is set in the database (`update users set role = 'ADMIN' where username = '...'`). Registration always creates `USER`.
+
 ### Scheduler
 
 PostgreSQL is the source of truth. Redis holds two queues that can be rebuilt at any time (ADR 002):
@@ -588,7 +598,7 @@ A process started with `SPRING_PROFILES_ACTIVE=worker` runs one worker (ADR 003)
 5. **Timeout.** The handler runs in a `Future`. After `timeoutSeconds` it is cancelled with an interrupt and the attempt is `TIMEOUT`. Java cannot kill a thread: a handler that ignores interrupts keeps running. The fence still rejects its late result, and the lease runs out because the worker stops renewing it.
 6. **Delivery is at-least-once.** A job can run twice after a crash or a lost lease, so handlers must be idempotent.
 
-A worker takes a job only when it has a free slot, so a queue of 1000 jobs does not pile up inside one worker. When the queue is empty it polls every `poll-min-ms`, backing off to `poll-max-ms`. On shutdown it stops claiming and waits up to 5 s for running jobs; the rest are interrupted, report nothing and wait for their lease to expire (the reaper arrives in F4; `cloudtask.worker.shutdown-grace` arrives in F3c).
+A worker takes a job only when it has a free slot, so a queue of 1000 jobs does not pile up inside one worker. When the queue is empty it polls every `poll-min-ms`, backing off to `poll-max-ms`. On shutdown it stops claiming and waits up to `shutdown-grace` (30 s by default) for running jobs; leases keep being renewed during that wait. Jobs still running afterwards are interrupted and report nothing: their row stays `RUNNING` until the lease expires (the reaper that recovers them arrives in F4).
 
 | **Property** | **Default** | **Meaning** |
 |---|---|---|
@@ -597,6 +607,9 @@ A worker takes a job only when it has a free slot, so a queue of 1000 jobs does 
 | `cloudtask.worker.lease-ms` | `30000` | How long a claim holds a job without renewal. Renewed every third of it |
 | `cloudtask.worker.poll-min-ms` | `200` | Pause between polls right after work was found |
 | `cloudtask.worker.poll-max-ms` | `1000` | Longest pause between polls while the queue is empty |
+| `cloudtask.worker.shutdown-grace` | `30s` | How long a stopping worker waits for running jobs. Keep `spring.lifecycle.timeout-per-shutdown-phase` (45 s) above it and the container `stop_grace_period` (60 s) above both |
+| `cloudtask.worker.heartbeat-interval` | `5s` | How often the worker rewrites its `worker:{id}:hb` key |
+| `cloudtask.worker.heartbeat-ttl` | `15s` | Life of the heartbeat key without a refresh. Must be longer than the interval |
 
 Run locally (after the API and Redis are up, with the same database settings as the API):
 
@@ -604,9 +617,34 @@ Run locally (after the API and Redis are up, with the same database settings as 
 SPRING_PROFILES_ACTIVE=worker SERVER_PORT=8081 java -jar cloud-task.jar
 ```
 
-The worker still starts the web server and security chain of the shared image, so it needs its own port when it shares a host with the API. The Compose worker service, its heartbeat and `GET /admin/workers` arrive in F3c.
+The worker still starts the web server and security chain of the shared image, so it needs its own port when it shares a host with the API. Compose does this for you (see "Running workers" below).
 
 Built-in handler in this release: `demo.work` with payload `{"durationMs": 0-60000, "failProbability": 0-1, "counterKey": "..."}`. All fields are optional and unknown fields are ignored. A bad value returns `400` at submit. `counterKey` is for tests: it counts runs and overlapping runs of the same key in Redis (`demo:counter:{ownerId}:{key}:runs|overlaps`, expire after 1 hour). The other handlers (`http.webhook`, `tasks.daily-digest`, `maintenance.cleanup`) are described under Handlers below.
+
+### Running workers
+
+`compose.yaml` runs one image in two services:
+
+| **Service** | **Profiles** | **Notes** |
+|---|---|---|
+| `app` | `api,scheduler` | Owns the Flyway migrations. Has a health check. Publishes port 8080. Heap `-Xmx384m`, memory limit 640 MB |
+| `worker` | `worker` | `SPRING_FLYWAY_ENABLED=false`, starts after `app` is healthy, no published port, no fixed container name. Actuator health on management port 8081 inside the container, used by its health check. Heap `-Xmx256m`, memory limit 448 MB |
+
+Setting `SPRING_PROFILES_ACTIVE` replaces the default `api,scheduler`, which is why `app` names both roles explicitly. Without it the app would run no scheduler and jobs would stay `PENDING`.
+
+```bash
+docker compose up -d --build --scale worker=2    # two workers; the default is one
+docker compose stop worker                       # graceful: waits for running jobs (up to 30 s)
+docker compose kill worker                       # crash: running jobs stay RUNNING until their lease expires
+```
+
+**Heartbeat.** Each worker writes `worker:{id}:hb` (JSON: id, start time, running jobs, concurrency) every 5 s with a 15 s TTL. A graceful stop deletes the key; a crashed worker's key expires. The heartbeat is for display only. A job is recovered because its lease runs out, never because a heartbeat is missing (ADR 003, ADR 005).
+
+**Graceful shutdown.** SIGTERM stops claiming, waits up to `shutdown-grace` for running jobs, then leaves the rest `RUNNING` with no result. In a local test, `docker compose stop worker` with two 12 s jobs running took 9 s and both ended `SUCCEEDED`.
+
+**After `docker compose kill worker`.** In a local test with 8 long jobs on two workers, the killed worker left the admin list about 10 s later (heartbeat TTL). Its 4 jobs stayed `RUNNING` with an expired lease and an entry in `jobs:processing`, and nothing moved them. That is the gap the F4 reaper closes. Until F4, a killed worker's jobs need a manual fix.
+
+**EC2.** CD starts one worker replica (`--scale worker=1`) and waits for both `/actuator/health` on the app and the worker container's health check. Check the memory limits against your instance size. The worker is not scraped by Prometheus yet (F7).
 
 ### Handlers
 

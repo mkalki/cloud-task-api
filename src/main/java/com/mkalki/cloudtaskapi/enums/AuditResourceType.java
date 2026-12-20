@@ -4,5 +4,6 @@ public enum AuditResourceType {
     TASK,
     SESSION,
     USER,
-    JOB
+    JOB,
+    WORKER
 }

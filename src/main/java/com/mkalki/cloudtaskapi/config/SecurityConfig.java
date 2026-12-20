@@ -43,6 +43,9 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.DELETE, "/api/v1/tasks/**")
                         .authenticated()
 
+                        .requestMatchers("/api/v1/admin/**")
+                        .hasRole("ADMIN")
+
                         .anyRequest().authenticated()
                 )
                 .sessionManagement(session ->
@@ -52,6 +55,11 @@ public class SecurityConfig {
                 .exceptionHandling(exception -> exception
                         .authenticationEntryPoint(
                                 new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)
+                        )
+                        // setStatus, not sendError: sendError makes the container dispatch to /error,
+                        // which needs authentication, so a 403 would turn into a 401.
+                        .accessDeniedHandler((request, response, accessDenied) ->
+                                response.setStatus(HttpStatus.FORBIDDEN.value())
                         )
                 )
                 .addFilterBefore(

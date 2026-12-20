@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -29,16 +30,18 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>A slot is taken before a job is claimed, so a job is never claimed that this worker cannot start.
  * With no job ready the loop waits {@code poll-min-ms}, doubling up to {@code poll-max-ms}.
  *
- * <p>Stopping: no new claims, then up to {@value #STOP_WAIT_SECONDS} seconds for running jobs to
+ * <p>Stopping: no new claims, then up to {@code cloudtask.worker.shutdown-grace} for running jobs to
  * finish. What is still running is interrupted and reports nothing; its lease expires and the
- * reaper of F4 recovers the job. F3c makes the wait configurable (cloudtask.worker.shutdown-grace).
+ * reaper of F4 recovers the job. Leases keep being renewed during the wait.
+ *
+ * <p>Heartbeat: from start until the end of stop() the worker rewrites a Redis key with a short TTL
+ * (see {@link WorkerHeartbeats}). The key is for display only; job recovery uses the job lease.
  */
 public class Worker implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(Worker.class);
 
     private static final long SLOT_WAIT_MS = 100;
-    static final long STOP_WAIT_SECONDS = 5;
 
     private final String workerId;
     private final WorkerProperties properties;
@@ -46,6 +49,7 @@ public class Worker implements SmartLifecycle {
     private final JobRunService runService;
     private final JobRepository jobRepository;
     private final JobHandlerRegistry registry;
+    private final WorkerHeartbeats heartbeats;
     private final Clock clock;
 
     private final AtomicBoolean running = new AtomicBoolean();
@@ -54,6 +58,8 @@ public class Worker implements SmartLifecycle {
     private ThreadPoolExecutor jobPool;
     private ExecutorService handlerPool;
     private ScheduledThreadPoolExecutor leaseTimer;
+    private ScheduledThreadPoolExecutor heartbeatTimer;
+    private volatile Instant startedAt;
     private JobAttemptRunner runner;
     private Thread pollThread;
 
@@ -64,6 +70,7 @@ public class Worker implements SmartLifecycle {
             JobRunService runService,
             JobRepository jobRepository,
             JobHandlerRegistry registry,
+            WorkerHeartbeats heartbeats,
             Clock clock
     ) {
         this.workerId = workerId;
@@ -72,6 +79,7 @@ public class Worker implements SmartLifecycle {
         this.runService = runService;
         this.jobRepository = jobRepository;
         this.registry = registry;
+        this.heartbeats = heartbeats;
         this.clock = clock;
         this.slots = new Semaphore(properties.concurrency());
     }
@@ -104,10 +112,14 @@ public class Worker implements SmartLifecycle {
                 handlerPool, leaseTimer);
 
         running.set(true);
+        startedAt = clock.instant();
+        heartbeatTimer = new ScheduledThreadPoolExecutor(1, threads("heartbeat"));
+        heartbeatTimer.scheduleWithFixedDelay(
+                this::publishHeartbeat, 0, properties.heartbeatInterval().toMillis(), TimeUnit.MILLISECONDS);
         pollThread = threads("poll").newThread(this::pollLoop);
         pollThread.start();
-        log.info("worker started workerId={} concurrency={} leaseMs={}",
-                workerId, properties.concurrency(), properties.leaseMs());
+        log.info("worker started workerId={} concurrency={} leaseMs={} shutdownGraceMs={}",
+                workerId, properties.concurrency(), properties.leaseMs(), properties.shutdownGrace().toMillis());
     }
 
     @Override
@@ -125,10 +137,14 @@ public class Worker implements SmartLifecycle {
             pollThread.interrupt();
         }
 
+        long graceMs = properties.shutdownGrace().toMillis();
+        log.info("worker stopping, waiting for running jobs workerId={} runningJobs={} graceMs={}",
+                workerId, activeJobs(), graceMs);
         jobPool.shutdown();
         try {
-            if (!jobPool.awaitTermination(STOP_WAIT_SECONDS, TimeUnit.SECONDS)) {
-                log.warn("worker stopping with jobs still running, their leases will expire workerId={}", workerId);
+            if (!jobPool.awaitTermination(graceMs, TimeUnit.MILLISECONDS)) {
+                log.warn("worker stopping with jobs still running, their leases will expire workerId={} runningJobs={}",
+                        workerId, activeJobs());
                 jobPool.shutdownNow();
                 jobPool.awaitTermination(2, TimeUnit.SECONDS);
             }
@@ -138,6 +154,15 @@ public class Worker implements SmartLifecycle {
         }
         handlerPool.shutdownNow();
         leaseTimer.shutdownNow();
+        // shutdown(), not shutdownNow(): a write in progress finishes, and no further tick runs.
+        heartbeatTimer.shutdown();
+        try {
+            // Let a heartbeat that is mid-write finish, or it could re-create the key after we delete it.
+            heartbeatTimer.awaitTermination(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        removeHeartbeat();
         log.info("worker stopped workerId={}", workerId);
     }
 
@@ -231,6 +256,25 @@ public class Worker implements SmartLifecycle {
                     job.id(), job.type(), job.attempt(), workerId, e.toString());
         } finally {
             slots.release();
+        }
+    }
+
+    private void publishHeartbeat() {
+        try {
+            heartbeats.publish(
+                    new WorkerStatus(workerId, startedAt, activeJobs(), properties.concurrency(), clock.instant()),
+                    properties.heartbeatTtl());
+        } catch (RuntimeException e) {
+            // Redis trouble must not stop the timer or the worker. The next tick tries again.
+            log.warn("heartbeat failed workerId={}: {}", workerId, e.toString());
+        }
+    }
+
+    private void removeHeartbeat() {
+        try {
+            heartbeats.remove(workerId);
+        } catch (RuntimeException e) {
+            log.warn("could not remove the heartbeat of workerId={}, it expires by itself: {}", workerId, e.toString());
         }
     }
 
