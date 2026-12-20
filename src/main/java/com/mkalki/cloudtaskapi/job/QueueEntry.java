@@ -11,4 +11,7 @@ public interface QueueEntry {
     int getPriority();
 
     Instant getRunAt();
+
+    /** Set on RUNNING rows only. */
+    Instant getLeaseExpiresAt();
 }

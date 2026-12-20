@@ -1,6 +1,7 @@
 package com.mkalki.cloudtaskapi.worker;
 
 import com.mkalki.cloudtaskapi.job.JobRepository;
+import com.mkalki.cloudtaskapi.job.JobFailureService;
 import com.mkalki.cloudtaskapi.job.handler.JobHandlerRegistry;
 import com.mkalki.cloudtaskapi.queue.QueueService;
 import org.springframework.context.annotation.Profile;
@@ -19,6 +20,7 @@ public class WorkerFactory {
     private final WorkerProperties properties;
     private final QueueService queueService;
     private final JobRunService runService;
+    private final JobFailureService failureService;
     private final JobRepository jobRepository;
     private final JobHandlerRegistry registry;
     private final WorkerHeartbeats heartbeats;
@@ -28,6 +30,7 @@ public class WorkerFactory {
             WorkerProperties properties,
             QueueService queueService,
             JobRunService runService,
+            JobFailureService failureService,
             JobRepository jobRepository,
             JobHandlerRegistry registry,
             WorkerHeartbeats heartbeats,
@@ -36,6 +39,7 @@ public class WorkerFactory {
         this.properties = properties;
         this.queueService = queueService;
         this.runService = runService;
+        this.failureService = failureService;
         this.jobRepository = jobRepository;
         this.registry = registry;
         this.heartbeats = heartbeats;
@@ -49,6 +53,7 @@ public class WorkerFactory {
     /** A new worker with its own id and the given settings. It is not started. */
     public Worker create(WorkerProperties custom) {
         return new Worker(
-                WorkerIds.newId(), custom, queueService, runService, jobRepository, registry, heartbeats, clock);
+                WorkerIds.newId(), custom, queueService, runService, failureService, jobRepository, registry,
+                heartbeats, clock);
     }
 }

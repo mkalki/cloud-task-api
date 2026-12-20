@@ -30,9 +30,6 @@ public class JobRunService {
 
     private static final Logger log = LoggerFactory.getLogger(JobRunService.class);
 
-    /** last_error and the error of an attempt are cut to this many characters. */
-    static final int MAX_ERROR_CHARS = 4096;
-
     private final JobRepository jobRepository;
     private final JobAttemptRepository attemptRepository;
     private final JobStateMachine stateMachine;
@@ -81,6 +78,8 @@ public class JobRunService {
                 job.getAttempt(),
                 job.getPayload(),
                 job.getTimeoutSeconds(),
+                job.getMaxAttempts(),
+                job.getPriority(),
                 workerId,
                 job.getStartedAt()));
     }
@@ -93,27 +92,21 @@ public class JobRunService {
     }
 
     /**
-     * Records the result of one attempt. The job update is fenced (id, RUNNING, attempt, worker).
+     * Records a successful run. The job update is fenced (id, RUNNING, attempt, worker).
      * If it changes no row the result is ignored and the attempt is stored as FENCED instead.
-     * The job update and the attempt row commit together.
+     * The job update and the attempt row commit together. Failures go to {@link JobFailureService}.
      *
-     * @param to      the status to move to (SUCCEEDED or DEAD)
-     * @param outcome what to store on the attempt when the result is accepted
      * @return true if the result was accepted
      */
-    public boolean finish(ClaimedJob job, JobStatus to, JobAttemptOutcome outcome, String error) {
+    public boolean succeed(ClaimedJob job) {
         Instant finishedAt = clock.instant();
-        String storedError = truncate(error);
 
         Boolean accepted = transactionTemplate.execute(status -> {
             boolean ok = stateMachine.transitionIfOwned(
-                    job.id(), job.attempt(), job.workerId(), to, storedError, finishedAt);
-            if (ok) {
-                attemptRepository.save(attemptRow(job, finishedAt, outcome, storedError));
-            } else {
-                String ignored = "Result ignored (" + outcome + ")" + (storedError == null ? "" : ": " + storedError);
-                attemptRepository.save(attemptRow(job, finishedAt, JobAttemptOutcome.FENCED, truncate(ignored)));
-            }
+                    job.id(), job.attempt(), job.workerId(), JobStatus.SUCCEEDED, null, finishedAt);
+            JobAttemptOutcome outcome = ok ? JobAttemptOutcome.SUCCEEDED : JobAttemptOutcome.FENCED;
+            String error = ok ? null : "Result ignored (SUCCEEDED)";
+            attemptRepository.save(attemptRow(job, finishedAt, outcome, error));
             return ok;
         });
         return Boolean.TRUE.equals(accepted);
@@ -123,13 +116,6 @@ public class JobRunService {
     public void recordLostLease(ClaimedJob job) {
         attemptRepository.save(attemptRow(job, clock.instant(), JobAttemptOutcome.FENCED,
                 "Lease lost: the handler was interrupted and no result was reported"));
-    }
-
-    static String truncate(String text) {
-        if (text == null || text.length() <= MAX_ERROR_CHARS) {
-            return text;
-        }
-        return text.substring(0, MAX_ERROR_CHARS);
     }
 
     private JobAttempt attemptRow(ClaimedJob job, Instant finishedAt, JobAttemptOutcome outcome, String error) {

@@ -13,7 +13,12 @@ import java.util.UUID;
 
 public interface JobAttemptRepository extends JpaRepository<JobAttempt, Long> {
 
-    List<JobAttempt> findByJobIdOrderByAttemptNoAscIdAsc(UUID jobId);
+    /**
+     * A job's history in the order the attempts started. attempt_no alone is not enough: an admin retry
+     * restarts it at 1. started_at puts the runs in time order, and the id keeps the rows of one run
+     * (for example a FENCED late result after a WORKER_LOST) in the order they were written.
+     */
+    List<JobAttempt> findByJobIdOrderByStartedAtAscIdAsc(UUID jobId);
 
     /**
      * Deletes attempts that finished before the cutoff, but only those of one owner's jobs that are in

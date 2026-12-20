@@ -141,4 +141,104 @@ public interface JobRepository extends JpaRepository<Job, UUID>, JpaSpecificatio
             @Param("lastError") String lastError,
             @Param("now") Instant now,
             @Param("finishedAt") Instant finishedAt);
+
+    /**
+     * The fenced result of a failed run that has attempts left: back to PENDING with a new run_at.
+     * Same fence as {@link #updateStatusIfOwned}. Call it through {@link JobStateMachine#retryIfOwned} only.
+     */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update Job j
+               set j.status = :to,
+                   j.updatedAt = :now,
+                   j.finishedAt = null,
+                   j.lastError = :lastError,
+                   j.runAt = :runAt,
+                   j.leaseExpiresAt = null,
+                   j.version = j.version + 1
+             where j.id = :id
+               and j.status = :from
+               and j.attempt = :attempt
+               and j.lockedBy = :workerId
+            """)
+    int updateRetryIfOwned(
+            @Param("id") UUID id,
+            @Param("from") JobStatus from,
+            @Param("to") JobStatus to,
+            @Param("attempt") int attempt,
+            @Param("workerId") String workerId,
+            @Param("lastError") String lastError,
+            @Param("runAt") Instant runAt,
+            @Param("now") Instant now);
+
+    /**
+     * The reaper's update for a run whose worker vanished: matches only while the row is still RUNNING for
+     * this attempt and worker AND its lease is still expired. A lease renewed a moment ago matches nothing.
+     * Of several reapers acting on the same row, exactly one gets 1. Call it through
+     * {@link JobStateMachine#transitionIfLeaseExpired} only.
+     */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update Job j
+               set j.status = :to,
+                   j.updatedAt = :now,
+                   j.finishedAt = :finishedAt,
+                   j.lastError = :lastError,
+                   j.runAt = :runAt,
+                   j.leaseExpiresAt = null,
+                   j.version = j.version + 1
+             where j.id = :id
+               and j.status = :from
+               and j.attempt = :attempt
+               and j.lockedBy = :workerId
+               and j.leaseExpiresAt < :now
+            """)
+    int updateStatusIfLeaseExpired(
+            @Param("id") UUID id,
+            @Param("from") JobStatus from,
+            @Param("to") JobStatus to,
+            @Param("attempt") int attempt,
+            @Param("workerId") String workerId,
+            @Param("lastError") String lastError,
+            @Param("runAt") Instant runAt,
+            @Param("now") Instant now,
+            @Param("finishedAt") Instant finishedAt);
+
+    /**
+     * Admin retry of a dead job: back to PENDING, attempts reset to 0, runnable now. last_error stays until
+     * the next run overwrites it. Call it through {@link JobStateMachine#reopen} only.
+     */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update Job j
+               set j.status = :to,
+                   j.attempt = 0,
+                   j.runAt = :now,
+                   j.updatedAt = :now,
+                   j.finishedAt = null,
+                   j.lockedBy = null,
+                   j.leaseExpiresAt = null,
+                   j.startedAt = null,
+                   j.version = j.version + 1
+             where j.id = :id
+               and j.status = :from
+            """)
+    int reopenIfCurrent(
+            @Param("id") UUID id,
+            @Param("from") JobStatus from,
+            @Param("to") JobStatus to,
+            @Param("now") Instant now);
+
+    /** Admin delete: removes the row only while it has this status. Its attempts go with it (ON DELETE CASCADE). */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("delete from Job j where j.id = :id and j.status = :status")
+    int deleteByIdIfStatus(@Param("id") UUID id, @Param("status") JobStatus status);
+
+    /** RUNNING rows whose lease ran out, oldest first. The reaper's main query (index idx_jobs_running_lease). */
+    List<Job> findByStatusAndLeaseExpiresAtBeforeOrderByLeaseExpiresAtAsc(
+            JobStatus status, Instant before, Limit limit);
 }

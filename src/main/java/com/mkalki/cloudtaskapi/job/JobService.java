@@ -140,7 +140,7 @@ public class JobService {
     public JobResponse get(UUID id) {
         Job job = findOwnedJob(id);
         List<JobAttempt> attempts =
-                attemptRepository.findByJobIdOrderByAttemptNoAscIdAsc(job.getId());
+                attemptRepository.findByJobIdOrderByStartedAtAscIdAsc(job.getId());
         return mapper.toResponse(job, attempts);
     }
 

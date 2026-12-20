@@ -122,4 +122,46 @@ public class JobStateMachine {
         return jobRepository.updateStatusIfOwned(
                 id, RUNNING, to, attempt, workerId, lastError, now, finishedAt) == 1;
     }
+
+    /**
+     * A failed run that still has attempts left: RUNNING to PENDING with {@code runAt} set by the caller.
+     * Fenced exactly like {@link #transitionIfOwned}: returns false when the run was cancelled or taken over,
+     * and the caller must then ignore its result. The job is not in Redis yet; the caller enqueues it.
+     */
+    public boolean retryIfOwned(
+            UUID id, int attempt, String workerId, String lastError, Instant runAt, Instant now) {
+        if (!canTransition(RUNNING, PENDING)) {
+            throw new IllegalJobTransitionException(RUNNING, PENDING);
+        }
+        return jobRepository.updateRetryIfOwned(id, RUNNING, PENDING, attempt, workerId, lastError, runAt, now) == 1;
+    }
+
+    /**
+     * The reaper takes a job away from a worker that stopped renewing its lease: RUNNING to PENDING (retry,
+     * with {@code runAt}) or to DEAD. Matches only while the row is still RUNNING for this attempt and worker
+     * and its lease is expired. Returns false when someone else got there first or the lease was renewed.
+     */
+    public boolean transitionIfLeaseExpired(
+            UUID id, int attempt, String workerId, JobStatus to, String lastError, Instant runAt, Instant now) {
+        if (to != PENDING && to != DEAD) {
+            throw new IllegalJobTransitionException(RUNNING, to);
+        }
+        if (!canTransition(RUNNING, to)) {
+            throw new IllegalJobTransitionException(RUNNING, to);
+        }
+        Instant finishedAt = to.isTerminal() ? now : null;
+        return jobRepository.updateStatusIfLeaseExpired(
+                id, RUNNING, to, attempt, workerId, lastError, runAt, now, finishedAt) == 1;
+    }
+
+    /**
+     * Admin retry: DEAD to PENDING in one conditional update that also resets {@code attempt} to 0 and sets
+     * {@code runAt = now}. Returns false when the row is no longer DEAD.
+     */
+    public boolean reopen(UUID id, Instant now) {
+        if (!canTransition(DEAD, PENDING)) {
+            throw new IllegalJobTransitionException(DEAD, PENDING);
+        }
+        return jobRepository.reopenIfCurrent(id, DEAD, PENDING, now) == 1;
+    }
 }
