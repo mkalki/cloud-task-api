@@ -82,6 +82,6 @@ class WebhookSubmitIntegrationTest extends JobApiTestSupport {
 
         submit(token, "{\"type\": \"no.such.type\"}")
                 .andExpect(status().isBadRequest())
-                .andExpect(content().string("Unknown job type. Valid types: [demo.work, http.webhook]"));
+                .andExpect(content().string("Unknown job type. Valid types: [demo.work, http.webhook, maintenance.cleanup, tasks.daily-digest]"));
     }
 }

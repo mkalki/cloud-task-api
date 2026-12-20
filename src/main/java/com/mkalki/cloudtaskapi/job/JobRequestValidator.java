@@ -7,6 +7,7 @@ import com.mkalki.cloudtaskapi.job.dto.CreateJobRequest;
 import com.mkalki.cloudtaskapi.job.exception.InvalidJobRequestException;
 import com.mkalki.cloudtaskapi.job.exception.PayloadTooLargeException;
 import com.mkalki.cloudtaskapi.job.handler.JobHandlerRegistry;
+import com.mkalki.cloudtaskapi.job.handler.SubmitContext;
 import org.springframework.stereotype.Component;
 
 import java.time.Clock;
@@ -42,7 +43,12 @@ public class JobRequestValidator {
         this.objectMapper = objectMapper;
     }
 
+    /** Validates for an ordinary user (no admin rights). */
     public ValidatedJob validate(CreateJobRequest request) {
+        return validate(request, new SubmitContext(false));
+    }
+
+    public ValidatedJob validate(CreateJobRequest request, SubmitContext submitter) {
         String type = request.type() == null ? "" : request.type().trim();
         if (type.isEmpty()) {
             throw new InvalidJobRequestException("Job type is required");
@@ -55,7 +61,7 @@ public class JobRequestValidator {
 
         Instant runAt = resolveRunAt(request, clock.instant());
         JsonNode payload = checkedPayload(request.payload());
-        registry.find(type).ifPresent(handler -> handler.validatePayload(payload));
+        registry.find(type).ifPresent(handler -> handler.validateSubmit(payload, submitter));
 
         return new ValidatedJob(
                 type,

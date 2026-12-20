@@ -55,6 +55,8 @@ public class JobController {
             @ApiResponse(responseCode = "200", description = "Idempotency-Key matched an existing job; it is returned unchanged."),
             @ApiResponse(responseCode = "400", description = "Unknown type or invalid field."),
             @ApiResponse(responseCode = "401", description = "Missing or invalid token."),
+            @ApiResponse(responseCode = "403", description = "The payload asks for something this user may not do, "
+                    + "for example maintenance.cleanup with scope GLOBAL without the ADMIN role."),
             @ApiResponse(responseCode = "413", description = "Payload is larger than 64 KB."),
             @ApiResponse(responseCode = "429", description = "Rate limit hit, or the active-job limit is reached.")
     })

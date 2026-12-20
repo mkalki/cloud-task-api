@@ -4,6 +4,7 @@ import com.mkalki.cloudtaskapi.exception.*;
 import com.mkalki.cloudtaskapi.job.exception.ActiveJobLimitExceededException;
 import com.mkalki.cloudtaskapi.job.exception.IllegalJobTransitionException;
 import com.mkalki.cloudtaskapi.job.exception.InvalidJobRequestException;
+import com.mkalki.cloudtaskapi.job.exception.JobForbiddenException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotCancellableException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotFoundException;
 import com.mkalki.cloudtaskapi.job.exception.PayloadTooLargeException;
@@ -104,6 +105,14 @@ public class GlobalExceptionHandler {
             InvalidJobRequestException ex) {
         return ResponseEntity
                 .status(HttpStatus.BAD_REQUEST)
+                .body(ex.getMessage());
+    }
+
+    @ExceptionHandler(JobForbiddenException.class)
+    public ResponseEntity<String> handleJobForbiddenException(
+            JobForbiddenException ex) {
+        return ResponseEntity
+                .status(HttpStatus.FORBIDDEN)
                 .body(ex.getMessage());
     }
 
