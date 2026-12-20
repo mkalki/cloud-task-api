@@ -2,7 +2,8 @@ package com.mkalki.cloudtaskapi.job.handler;
 
 /**
  * Thrown by a handler when retrying cannot help (for example an HTTP 4xx answer or an invalid
- * payload). From F4 on such a job goes straight to DEAD. Until then every failure goes to DEAD.
+ * payload). Such a job goes straight to DEAD, whatever attempts it has left. Any other exception is
+ * retried with backoff until max_attempts is reached.
  */
 public class PermanentJobFailure extends RuntimeException {
 

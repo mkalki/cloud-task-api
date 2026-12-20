@@ -1,9 +1,12 @@
 package com.mkalki.cloudtaskapi.worker;
 
 import com.mkalki.cloudtaskapi.job.JobApiTestSupport;
+import com.mkalki.cloudtaskapi.job.FailedRun;
+import com.mkalki.cloudtaskapi.job.JobFailureService;
 import com.mkalki.cloudtaskapi.queue.QueueService;
 import com.mkalki.cloudtaskapi.queue.RedisKeys;
 import com.mkalki.cloudtaskapi.scheduler.JobPromoter;
+import com.mkalki.cloudtaskapi.scheduler.JobReaper;
 import com.mkalki.cloudtaskapi.scheduler.QueueReconciler;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -11,6 +14,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.sql.Timestamp;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -41,6 +46,18 @@ abstract class WorkerTestSupport extends JobApiTestSupport {
 
     @Autowired
     protected ControlledHandler controlled;
+
+    @Autowired
+    protected JobRunService runService;
+
+    @Autowired
+    protected JobReaper reaper;
+
+    @Autowired
+    protected JobFailureService failureService;
+
+    @Autowired
+    protected Clock clock;
 
     protected String token;
 
@@ -81,9 +98,15 @@ abstract class WorkerTestSupport extends JobApiTestSupport {
 
     protected UUID submitJob(String userToken, String type, int priority, String payloadJson, int timeoutSeconds)
             throws Exception {
+        return submitJob(userToken, type, priority, payloadJson, timeoutSeconds, 3);
+    }
+
+    protected UUID submitJob(
+            String userToken, String type, int priority, String payloadJson, int timeoutSeconds, int maxAttempts)
+            throws Exception {
         String body = """
-                {"type": "%s", "priority": %d, "timeoutSeconds": %d, "payload": %s}
-                """.formatted(type, priority, timeoutSeconds, payloadJson);
+                {"type": "%s", "priority": %d, "timeoutSeconds": %d, "maxAttempts": %d, "payload": %s}
+                """.formatted(type, priority, timeoutSeconds, maxAttempts, payloadJson);
         return UUID.fromString(submitOk(userToken, body));
     }
 
@@ -116,6 +139,64 @@ abstract class WorkerTestSupport extends JobApiTestSupport {
 
     protected void awaitStatus(UUID id, String expected) {
         await().atMost(PATIENCE).untilAsserted(() -> assertThat(statusOf(id)).isEqualTo(expected));
+    }
+
+    protected int attemptRows(UUID id) {
+        return jdbc.queryForObject("select count(*) from job_attempts where job_id = ?", Integer.class, id);
+    }
+
+    /**
+     * Keeps promoting due jobs while it waits, so a retry that became due is queued and a worker takes it.
+     * It also reconciles, like the scheduler's timer does: a worker can claim an id between the promoter's Redis
+     * step and its SQL step, drop the claim because the row is still PENDING, and leave a QUEUED row that is in
+     * no queue. The reconciler puts it back in jobs:ready.
+     */
+    protected void awaitStatusPromoting(UUID id, String expected) {
+        await().atMost(PATIENCE).untilAsserted(() -> {
+            promoter.promoteDue();
+            reconciler.reconcile();
+            assertThat(statusOf(id)).isEqualTo(expected);
+        });
+    }
+
+    /** Keeps running the reaper while it waits for the lease to expire and the job to be recovered. */
+    protected void awaitReaped(UUID id, String expected) {
+        await().atMost(PATIENCE).untilAsserted(() -> {
+            reaper.reap();
+            assertThat(statusOf(id)).isEqualTo(expected);
+        });
+    }
+
+    protected void awaitLeaseExpired(UUID id) {
+        await().atMost(PATIENCE).until(() -> {
+            Timestamp lease = jdbc.queryForObject(
+                    "select lease_expires_at from jobs where id = ?", Timestamp.class, id);
+            return lease != null && lease.toInstant().isBefore(clock.instant());
+        });
+    }
+
+    /**
+     * A run whose worker vanishes: the job is RUNNING under the worker id "dead-worker", the entry is in
+     * jobs:processing, and nobody ever renews the lease or reports a result.
+     */
+    protected ClaimedJob startAbandonedRun(UUID id, long leaseMs) {
+        awaitQueued(id);
+        assertThat(queue.claim(clock.millis() + leaseMs)).contains(id);
+        return runService.claim(id, "dead-worker", leaseMs).orElseThrow();
+    }
+
+    /** Promotes due jobs until this one is QUEUED. A retry becomes due after its (short, in tests) backoff. */
+    protected void awaitQueued(UUID id) {
+        awaitStatusPromoting(id, "QUEUED");
+    }
+
+    protected static FailedRun failedRun(ClaimedJob run) {
+        return new FailedRun(
+                run.id(), run.type(), run.attempt(), run.maxAttempts(), run.priority(), run.workerId(), run.startedAt());
+    }
+
+    protected boolean inScheduled(UUID id, int priority) {
+        return redis.opsForZSet().score(RedisKeys.SCHEDULED, RedisKeys.scheduledMember(priority, id)) != null;
     }
 
     protected void flushRedis() {

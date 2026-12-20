@@ -5,8 +5,10 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -23,6 +25,7 @@ public class QueueService {
     private static final DefaultRedisScript<Long> REMOVE = script("remove.lua", Long.class);
     private static final DefaultRedisScript<String> CLAIM = script("claim.lua", String.class);
     private static final DefaultRedisScript<Long> RENEW_LEASE = script("renew_lease.lua", Long.class);
+    private static final DefaultRedisScript<Long> REMOVE_EXPIRED = script("remove_expired.lua", Long.class);
 
     private final StringRedisTemplate redis;
 
@@ -86,6 +89,66 @@ public class QueueService {
     /** Removes the job from jobs:processing. Calling it for a job that is not there changes nothing. */
     public void release(UUID jobId) {
         redis.opsForZSet().remove(RedisKeys.PROCESSING, jobId.toString());
+    }
+
+    /**
+     * Removes the job from jobs:processing only if its deadline is at or before nowMs, in one atomic step.
+     * A lease that a worker renewed after the reaper read it is left alone.
+     *
+     * @return true if the entry was removed
+     */
+    public boolean releaseIfExpired(UUID jobId, long nowMs) {
+        Long removed = redis.execute(
+                REMOVE_EXPIRED,
+                List.of(RedisKeys.PROCESSING),
+                jobId.toString(),
+                Long.toString(nowMs));
+        return removed != null && removed == 1;
+    }
+
+    /**
+     * Puts a job back into jobs:processing only if it is not there (ZADD NX, one command). The reconciler uses it
+     * for RUNNING rows after Redis lost its data, with the lease deadline stored in PostgreSQL.
+     *
+     * @return true if the entry was added
+     */
+    public boolean restoreProcessing(UUID jobId, long leaseDeadlineMs) {
+        Boolean added = redis.opsForZSet().addIfAbsent(RedisKeys.PROCESSING, jobId.toString(), leaseDeadlineMs);
+        return Boolean.TRUE.equals(added);
+    }
+
+    /**
+     * Entries of jobs:processing whose lease deadline is at or before nowMs, oldest first, at most limit.
+     * One ZRANGEBYSCORE, so it is atomic. A member that is not a job id is removed and not returned.
+     */
+    public List<UUID> expiredProcessing(long nowMs, int limit) {
+        Set<String> members = redis.opsForZSet()
+                .rangeByScore(RedisKeys.PROCESSING, Double.NEGATIVE_INFINITY, nowMs, 0, limit);
+        if (members == null) {
+            return List.of();
+        }
+        List<UUID> ids = new ArrayList<>();
+        for (String member : members) {
+            try {
+                ids.add(UUID.fromString(member));
+            } catch (IllegalArgumentException e) {
+                redis.opsForZSet().remove(RedisKeys.PROCESSING, member);
+            }
+        }
+        return ids;
+    }
+
+    /** How many entries each queue holds right now. Three separate reads, so the numbers are not one snapshot. */
+    public QueueDepths depths() {
+        return new QueueDepths(
+                size(RedisKeys.SCHEDULED),
+                size(RedisKeys.READY),
+                size(RedisKeys.PROCESSING));
+    }
+
+    private long size(String key) {
+        Long size = redis.opsForZSet().zCard(key);
+        return size == null ? 0 : size;
     }
 
     /**

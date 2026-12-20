@@ -70,7 +70,11 @@ class WebhookJobIntegrationTest extends WorkerTestSupport {
     }
 
     private UUID submitWebhook(String payload) throws Exception {
-        return submitJob(token, "http.webhook", 5, payload, 300);
+        return submitWebhook(payload, 3);
+    }
+
+    private UUID submitWebhook(String payload, int maxAttempts) throws Exception {
+        return submitJob(token, "http.webhook", 5, payload, 300, maxAttempts);
     }
 
     private String lastError(UUID id) {
@@ -107,11 +111,27 @@ class WebhookJobIntegrationTest extends WorkerTestSupport {
 
         assertThat(lastError(id)).contains("HTTP 404").contains("not retryable");
         assertThat(outcomesOf(id)).containsExactly("FAILED");
+        // The job had 3 attempts, and a 4xx still stopped it after the first one.
+        assertThat(jdbc.queryForObject("select attempt from jobs where id = ?", Integer.class, id)).isEqualTo(1);
+        assertThat(calls).containsExactly("/missing");
     }
 
     @Test
-    void aRetryableStatusFailsTheAttemptAndTheJobIsDeadUntilRetriesExistInF4() throws Exception {
+    void aRetryableStatusIsRetriedUntilTheAttemptsAreUsedUp() throws Exception {
         UUID id = submitWebhook("{\"url\": \"" + url("/unavailable") + "\"}");
+        promoteAll();
+        startWorker(props(1, 30_000));
+
+        awaitStatusPromoting(id, "DEAD");
+
+        assertThat(outcomesOf(id)).containsExactly("FAILED", "FAILED", "FAILED");
+        assertThat(calls).containsExactly("/unavailable", "/unavailable", "/unavailable");
+        assertThat(lastError(id)).contains("HTTP 503").contains("retryable");
+    }
+
+    @Test
+    void aRetryableStatusOnTheLastAttemptKillsTheJobWithTheStatusInLastError() throws Exception {
+        UUID id = submitWebhook("{\"url\": \"" + url("/unavailable") + "\"}", 1);
         promoteAll();
         startWorker(props(1, 30_000));
 

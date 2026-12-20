@@ -1,6 +1,7 @@
 package com.mkalki.cloudtaskapi.worker;
 
 import com.mkalki.cloudtaskapi.job.JobRepository;
+import com.mkalki.cloudtaskapi.job.JobFailureService;
 import com.mkalki.cloudtaskapi.job.handler.JobHandlerRegistry;
 import com.mkalki.cloudtaskapi.queue.QueueService;
 import org.slf4j.Logger;
@@ -47,6 +48,7 @@ public class Worker implements SmartLifecycle {
     private final WorkerProperties properties;
     private final QueueService queueService;
     private final JobRunService runService;
+    private final JobFailureService failureService;
     private final JobRepository jobRepository;
     private final JobHandlerRegistry registry;
     private final WorkerHeartbeats heartbeats;
@@ -68,6 +70,7 @@ public class Worker implements SmartLifecycle {
             WorkerProperties properties,
             QueueService queueService,
             JobRunService runService,
+            JobFailureService failureService,
             JobRepository jobRepository,
             JobHandlerRegistry registry,
             WorkerHeartbeats heartbeats,
@@ -77,6 +80,7 @@ public class Worker implements SmartLifecycle {
         this.properties = properties;
         this.queueService = queueService;
         this.runService = runService;
+        this.failureService = failureService;
         this.jobRepository = jobRepository;
         this.registry = registry;
         this.heartbeats = heartbeats;
@@ -108,7 +112,7 @@ public class Worker implements SmartLifecycle {
         leaseTimer = new ScheduledThreadPoolExecutor(2, threads("lease"));
         leaseTimer.setRemoveOnCancelPolicy(true);
         runner = new JobAttemptRunner(
-                workerId, properties, queueService, runService, jobRepository, registry, clock,
+                workerId, properties, queueService, runService, failureService, jobRepository, registry, clock,
                 handlerPool, leaseTimer);
 
         running.set(true);

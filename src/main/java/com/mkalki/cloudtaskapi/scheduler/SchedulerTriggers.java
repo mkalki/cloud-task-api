@@ -10,7 +10,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 /**
- * Starts the promote loop and the reconciler. Kept apart from the logic classes so tests can
+ * Starts the promote loop, the reaper and the reconciler. Kept apart from the logic classes so tests can
  * switch the timers off (cloudtask.scheduler.enabled=false) and call the logic directly.
  * A failure is logged and the next tick tries again: Redis being down must not kill the loop.
  */
@@ -22,10 +22,12 @@ public class SchedulerTriggers {
     private static final Logger log = LoggerFactory.getLogger(SchedulerTriggers.class);
 
     private final JobPromoter promoter;
+    private final JobReaper reaper;
     private final QueueReconciler reconciler;
 
-    public SchedulerTriggers(JobPromoter promoter, QueueReconciler reconciler) {
+    public SchedulerTriggers(JobPromoter promoter, JobReaper reaper, QueueReconciler reconciler) {
         this.promoter = promoter;
+        this.reaper = reaper;
         this.reconciler = reconciler;
     }
 
@@ -35,6 +37,15 @@ public class SchedulerTriggers {
             promoter.promoteDue();
         } catch (RuntimeException e) {
             log.warn("promote run failed, will retry: {}", e.toString());
+        }
+    }
+
+    @Scheduled(fixedDelayString = "${cloudtask.scheduler.reaper-interval:PT5S}")
+    void reap() {
+        try {
+            reaper.reap();
+        } catch (RuntimeException e) {
+            log.warn("reaper run failed, will retry: {}", e.toString());
         }
     }
 

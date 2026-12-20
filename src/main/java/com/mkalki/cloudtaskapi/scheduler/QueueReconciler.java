@@ -20,6 +20,9 @@ import java.util.UUID;
  *
  * - PENDING rows are put in jobs:scheduled.
  * - QUEUED rows that are in neither jobs:ready nor jobs:processing are put in jobs:ready.
+ * - RUNNING rows that are not in jobs:processing get their entry back, with the lease deadline stored
+ *   in PostgreSQL. After a Redis wipe the worker's next lease renewal then succeeds and the job keeps running.
+ *   A dead worker's entry is already expired, so the reaper recovers it.
  *
  * Rows are read in pages ordered by id. The cursor is the last id the database returned and is
  * handed back to the database unchanged, so Java never has to compare UUIDs (Java and
@@ -45,6 +48,7 @@ public class QueueReconciler {
     public ReconcileResult reconcile() {
         int pending = 0;
         int restored = 0;
+        int running = 0;
 
         UUID cursor = LOWEST_UUID;
         List<QueueEntry> page;
@@ -68,12 +72,25 @@ public class QueueReconciler {
             cursor = page.isEmpty() ? cursor : page.get(page.size() - 1).getId();
         } while (page.size() == properties.reconcileBatchSize());
 
-        if (restored > 0) {
-            log.info("reconciled queues: pendingEnsured={} queuedRestored={}", pending, restored);
+        cursor = LOWEST_UUID;
+        do {
+            page = nextPage(JobStatus.RUNNING, cursor);
+            for (QueueEntry entry : page) {
+                if (entry.getLeaseExpiresAt() != null
+                        && queueService.restoreProcessing(entry.getId(), entry.getLeaseExpiresAt().toEpochMilli())) {
+                    running++;
+                }
+            }
+            cursor = page.isEmpty() ? cursor : page.get(page.size() - 1).getId();
+        } while (page.size() == properties.reconcileBatchSize());
+
+        if (restored > 0 || running > 0) {
+            log.info("reconciled queues: pendingEnsured={} queuedRestored={} runningRestored={}",
+                    pending, restored, running);
         } else {
             log.debug("reconciled queues: pendingEnsured={} queuedRestored=0", pending);
         }
-        return new ReconcileResult(pending, restored);
+        return new ReconcileResult(pending, restored, running);
     }
 
     private List<QueueEntry> nextPage(JobStatus status, UUID cursor) {
@@ -84,7 +101,8 @@ public class QueueReconciler {
     /**
      * @param pendingEnsured PENDING rows written to jobs:scheduled (a no-op for those already there)
      * @param queuedRestored QUEUED rows that were in neither ready nor processing and were added to ready
+     * @param runningRestored RUNNING rows that were missing from processing and were added back
      */
-    public record ReconcileResult(int pendingEnsured, int queuedRestored) {
+    public record ReconcileResult(int pendingEnsured, int queuedRestored, int runningRestored) {
     }
 }

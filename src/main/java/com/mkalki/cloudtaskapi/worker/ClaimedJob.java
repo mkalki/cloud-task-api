@@ -16,6 +16,8 @@ public record ClaimedJob(
         int attempt,
         JsonNode payload,
         int timeoutSeconds,
+        int maxAttempts,
+        int priority,
         String workerId,
         Instant startedAt
 ) {

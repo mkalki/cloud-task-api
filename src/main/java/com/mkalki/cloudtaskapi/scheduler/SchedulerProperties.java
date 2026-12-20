@@ -13,6 +13,8 @@ import java.time.Duration;
  * @param promoteBatchSize   most jobs moved from scheduled to ready in one run
  * @param reconcileInterval  pause between two reconcile runs
  * @param reconcileBatchSize rows read from PostgreSQL per page while reconciling
+ * @param reaperInterval     pause between two reaper runs (recovers jobs of crashed workers)
+ * @param reapBatchSize      most expired jobs and queue entries the reaper handles per source in one run
  */
 @ConfigurationProperties(prefix = "cloudtask.scheduler")
 public record SchedulerProperties(
@@ -20,6 +22,8 @@ public record SchedulerProperties(
         @DefaultValue("PT1S") Duration pollInterval,
         @DefaultValue("100") int promoteBatchSize,
         @DefaultValue("PT60S") Duration reconcileInterval,
-        @DefaultValue("500") int reconcileBatchSize
+        @DefaultValue("500") int reconcileBatchSize,
+        @DefaultValue("PT5S") Duration reaperInterval,
+        @DefaultValue("100") int reapBatchSize
 ) {
 }

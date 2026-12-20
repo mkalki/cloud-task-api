@@ -17,6 +17,11 @@ public class WorkerTestConfig {
     }
 
     @Bean
+    FlakyHandler flakyHandler() {
+        return new FlakyHandler();
+    }
+
+    @Bean
     @Primary
     RecordingEmailSender recordingEmailSender() {
         return new RecordingEmailSender();
