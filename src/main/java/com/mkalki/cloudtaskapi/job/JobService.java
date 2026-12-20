@@ -12,6 +12,7 @@ import com.mkalki.cloudtaskapi.job.exception.ActiveJobLimitExceededException;
 import com.mkalki.cloudtaskapi.job.exception.InvalidJobRequestException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotCancellableException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotFoundException;
+import com.mkalki.cloudtaskapi.job.handler.SubmitContext;
 import com.mkalki.cloudtaskapi.queue.QueueService;
 import com.mkalki.cloudtaskapi.service.AuditService;
 import org.slf4j.Logger;
@@ -109,7 +110,8 @@ public class JobService {
     public SubmitResult submit(CreateJobRequest request, String idempotencyKey) {
         Long userId = currentUserId();
         String key = normalizeKey(idempotencyKey);
-        ValidatedJob validated = validator.validate(request);
+        ValidatedJob validated = validator.validate(
+                request, new SubmitContext(requestContextProvider.isCurrentUserAdmin()));
 
         if (key != null) {
             Optional<Job> existing = jobRepository.findByOwnerIdAndIdempotencyKey(userId, key);
