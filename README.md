@@ -527,7 +527,7 @@ Submit request body:
 }
 ```
 
-Only `type` is required. Use `runAt` (ISO-8601 UTC) or `delaySeconds`, not both. Valid types are the registered handlers (currently `demo.work`).
+Only `type` is required. Use `runAt` (ISO-8601 UTC) or `delaySeconds`, not both. Valid types are the registered handlers (currently `demo.work` and `http.webhook`).
 
 | **Rule** | **Result** |
 |---|---|
@@ -605,7 +605,60 @@ SPRING_PROFILES_ACTIVE=worker SERVER_PORT=8081 java -jar cloud-task.jar
 
 The worker still starts the web server and security chain of the shared image, so it needs its own port when it shares a host with the API. The Compose worker service, its heartbeat and `GET /admin/workers` arrive in F3c.
 
-Built-in handler in this release: `demo.work` with payload `{"durationMs": 0-60000, "failProbability": 0-1, "counterKey": "..."}`. All fields are optional and unknown fields are ignored. A bad value returns `400` at submit. `counterKey` is for tests: it counts runs and overlapping runs of the same key in Redis (`demo:counter:{ownerId}:{key}:runs|overlaps`, expire after 1 hour).
+Built-in handler in this release: `demo.work` with payload `{"durationMs": 0-60000, "failProbability": 0-1, "counterKey": "..."}`. All fields are optional and unknown fields are ignored. A bad value returns `400` at submit. `counterKey` is for tests: it counts runs and overlapping runs of the same key in Redis (`demo:counter:{ownerId}:{key}:runs|overlaps`, expire after 1 hour). The second handler, http.webhook, is described under Handlers below.
+
+### Handlers
+
+A job's `type` must be a registered handler (ADR 004). A payload is data: it can configure a handler but never adds code. Every handler checks its payload at submit time (400) and again when it runs.
+
+#### http.webhook
+
+Calls a URL on behalf of the job owner.
+
+```json
+{
+  "type": "http.webhook",
+  "payload": {
+    "url": "https://hooks.example.com/notify",
+    "method": "POST",
+    "headers": { "X-Request-Id": "order-4711", "Authorization": "Bearer ..." },
+    "body": { "event": "order.shipped" }
+  }
+}
+```
+
+| **Field** | **Rule** |
+|---|---|
+| `url` | Required. `http` or `https`, at most 2048 characters, no user name or password, no private or loopback IP address |
+| `method` | `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. Default `POST` |
+| `headers` | Optional, at most 10. Allowed names: `Accept`, `Content-Type`, `User-Agent`, `Authorization`, `X-Request-Id`, `X-Webhook-Signature`, `X-Api-Key`. Values are text without line breaks |
+| `body` | Optional, only with `POST`, `PUT` or `PATCH`. Text is sent as is. Any other JSON value is sent as JSON text with `Content-Type: application/json` |
+
+Unknown payload fields are rejected.
+
+**Result.** `2xx` succeeds. `408`, `429`, `5xx` and network failures (timeout, connection refused) are retryable failures. Any other status, a redirect without a `Location`, and a refused request are permanent failures. Until F4 adds retries, every failure ends in `DEAD` and `last_error` says which kind it was. Delivery is at-least-once, so the receiver may see the same call twice: send an `X-Request-Id` header and ignore repeats.
+
+**SSRF protection.** The webhook handler runs inside our network, so it must not be a way to reach internal services or the cloud metadata address.
+
+- Every connection goes through a DNS resolver that refuses the whole answer if any address is loopback, private (10/8, 172.16/12, 192.168/16), link-local (169.254/16, including 169.254.169.254), carrier-grade NAT (100.64/10), multicast, reserved, unspecified, or an IPv6 form of those (::1, fc00::/7, fe80::/10, IPv4-mapped, 6to4, Teredo). Apache connects to the addresses it was given, so a DNS name cannot change its answer between the check and the connection (DNS rebinding).
+- IP addresses written into the URL are checked before connecting. Ambiguous forms such as `127.1` or `2130706433` are refused.
+- Redirects are followed by the handler, at most 3, and each one is checked again from the start. On a redirect to another origin only Accept, User-Agent and Content-Type are sent on.
+- The body is read up to a limit and the connection is then dropped. There are connect, read and total timeouts. There is no proxy and no automatic retry.
+- Headers outside the allowlist (Host, Cookie, X-Forwarded-For, Content-Length ...) are refused.
+- A host name that points to a private address passes the submit check (only IP literals can be judged then) and is refused when the job runs: the job becomes `DEAD`.
+- The URL, headers and body never appear in logs or error messages.
+
+| **Property** | **Default** | **Meaning** |
+|---|---|---|
+| `cloudtask.webhook.allow-loopback` | `false` | **Tests only.** Allows 127.0.0.0/8 and ::1 so a test can call a local server. Every other private range stays blocked. Never set it in production |
+| `cloudtask.webhook.connect-timeout-ms` | `5000` | Longest wait to open a connection |
+| `cloudtask.webhook.read-timeout-ms` | `10000` | Longest wait for the next bytes of a response |
+| `cloudtask.webhook.total-timeout-ms` | `30000` | Longest time for one call, redirects included |
+| `cloudtask.webhook.max-response-bytes` | `1048576` | Response bytes read before the connection is dropped |
+| `cloudtask.webhook.max-redirects` | `3` | Redirects followed (0 to 10) |
+
+The job's own `timeoutSeconds` (default 300) still applies on top of these limits.
+
 
 ---
 
