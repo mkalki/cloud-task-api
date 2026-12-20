@@ -1,3 +1,14 @@
+# CloudTask stack. One image runs in three roles (Spring profiles): app = api + scheduler, worker = jobs.
+# Run more workers locally with: docker compose up -d --build --scale worker=2
+
+x-database-env: &database-env
+  SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cloudtask
+  DB_USERNAME: ${POSTGRES_USER}
+  DB_PASSWORD: ${POSTGRES_PASSWORD}
+  JWT_SECRET: ${JWT_SECRET}
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+
 services:
   postgres:
     image: postgres:18
@@ -24,20 +35,56 @@ services:
 
   app:
     build: .
+    # The worker service runs this same image, so it is named once here and built once.
+    image: cloudtask-api:local
     depends_on:
       postgres:
         condition: service_started
       redis:
         condition: service_healthy
     environment:
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cloudtask
-      DB_USERNAME: ${POSTGRES_USER}
-      DB_PASSWORD: ${POSTGRES_PASSWORD}
-      JWT_SECRET: ${JWT_SECRET}
-      REDIS_HOST: redis
-      REDIS_PORT: "6379"
+      <<: *database-env
+      # Setting this variable replaces the default "api,scheduler", so both roles are named here.
+      SPRING_PROFILES_ACTIVE: api,scheduler
+      # Heap below the container limit leaves room for metaspace, thread stacks and buffers.
+      JAVA_TOOL_OPTIONS: "-Xmx384m"
+    mem_limit: 640m
     ports:
       - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
+  # Claims jobs from Redis and runs them. No published port, no fixed container_name, so it can be scaled.
+  # Flyway is off: the app service owns the migrations, and the worker starts after the app is healthy.
+  worker:
+    image: cloudtask-api:local
+    depends_on:
+      app:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *database-env
+      SPRING_PROFILES_ACTIVE: worker
+      SPRING_FLYWAY_ENABLED: "false"
+      # Actuator (health) on its own port. The job API port of this process is not published.
+      MANAGEMENT_SERVER_PORT: "8081"
+      # Heap below the container limit leaves room for metaspace, thread stacks and buffers.
+      JAVA_TOOL_OPTIONS: "-Xmx256m"
+    mem_limit: 448m
+    # Longer than cloudtask.worker.shutdown-grace (30 s) + the shutdown phase overhead.
+    # The Docker default of 10 s would SIGKILL the worker while it waits for running jobs.
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
 
   prometheus:
     image: prom/prometheus

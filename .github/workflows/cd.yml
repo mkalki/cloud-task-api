@@ -79,21 +79,47 @@ jobs:
             done
 
             echo "Starting containers..."
-            docker compose up -d --no-build --remove-orphans
+            # One worker replica on EC2. The worker service waits for the app to be healthy.
+            if ! docker compose up -d --no-build --remove-orphans --scale worker=1; then
+              echo "docker compose up failed"
+              docker compose ps
+              docker compose logs --tail=100 app worker || true
+              exit 1
+            fi
 
             echo "Waiting for application health check..."
             for i in {1..24}; do
               if curl -fsS http://localhost:8080/actuator/health; then
                 echo
                 echo "Application is healthy"
-                exit 0
+                break
               fi
 
               echo "Attempt $i/24: Application is not ready yet..."
               sleep 5
+
+              if [ "$i" -eq 24 ]; then
+                echo "Application failed health check"
+                docker compose ps
+                docker compose logs --tail=100 app || true
+                exit 1
+              fi
             done
 
-            echo "Application failed health check"
+            echo "Waiting for the worker health check..."
+            for i in {1..24}; do
+              worker_id=$(docker compose ps -q worker | head -n 1)
+              status=$(docker inspect --format '{{.State.Health.Status}}' "$worker_id" 2>/dev/null || echo "missing")
+              if [ "$status" = "healthy" ]; then
+                echo "Worker is healthy"
+                exit 0
+              fi
+
+              echo "Attempt $i/24: worker status is $status"
+              sleep 5
+            done
+
+            echo "Worker failed health check"
             docker compose ps
-            docker compose logs --tail=100 app || true
+            docker compose logs --tail=100 worker || true
             exit 1
