@@ -27,7 +27,10 @@ public abstract class IntegrationTestConfig {
                     .withDatabaseName("cloudtask")
                     .withUsername("test")
                     .withPassword("test")
-                    .withEnv("TZ", "Asia/Kolkata");
+                    .withEnv("TZ", "Asia/Kolkata")
+                    // Every cached Spring context keeps its own connection pool. The default limit of 100
+                    // runs out once the suite has about ten distinct contexts.
+                    .withCommand("postgres", "-c", "max_connections=300");
 
     static GenericContainer<?> redis =
             new GenericContainer<>(DockerImageName.parse(REDIS_IMAGE))

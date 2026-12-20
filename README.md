@@ -527,11 +527,12 @@ Submit request body:
 }
 ```
 
-Only `type` is required. Use `runAt` (ISO-8601 UTC) or `delaySeconds`, not both. Valid types are the registered handlers (currently `demo.work` and `http.webhook`).
+Only `type` is required. Use `runAt` (ISO-8601 UTC) or `delaySeconds`, not both. Valid types are the registered handlers (currently `demo.work`, `http.webhook`, `maintenance.cleanup` and `tasks.daily-digest`).
 
 | **Rule** | **Result** |
 |---|---|
-| Unknown type, out-of-range field, `runAt` more than 365 days ahead | `400` |
+| Unknown type, out-of-range field, `runAt` more than 365 days ahead, a payload the handler rejects | `400` |
+| A `maintenance.cleanup` job with `scope: GLOBAL` from a user without the ADMIN role | `403` |
 | Payload larger than 64 KB, or request body larger than 72 KB | `413` |
 | Missing or invalid token | `401` |
 | Too many requests, or the active-job limit is reached | `429` |
@@ -618,7 +619,7 @@ SPRING_PROFILES_ACTIVE=worker SERVER_PORT=8081 java -jar cloud-task.jar
 
 The worker still starts the web server and security chain of the shared image, so it needs its own port when it shares a host with the API. Compose does this for you (see "Running workers" below).
 
-Built-in handler in this release: `demo.work` with payload `{"durationMs": 0-60000, "failProbability": 0-1, "counterKey": "..."}`. All fields are optional and unknown fields are ignored. A bad value returns `400` at submit. `counterKey` is for tests: it counts runs and overlapping runs of the same key in Redis (`demo:counter:{ownerId}:{key}:runs|overlaps`, expire after 1 hour). The second handler, http.webhook, is described under Handlers below.
+Built-in handler in this release: `demo.work` with payload `{"durationMs": 0-60000, "failProbability": 0-1, "counterKey": "..."}`. All fields are optional and unknown fields are ignored. A bad value returns `400` at submit. `counterKey` is for tests: it counts runs and overlapping runs of the same key in Redis (`demo:counter:{ownerId}:{key}:runs|overlaps`, expire after 1 hour). The other handlers (`http.webhook`, `tasks.daily-digest`, `maintenance.cleanup`) are described under Handlers below.
 
 ### Running workers
 
@@ -696,6 +697,48 @@ Unknown payload fields are rejected.
 | `cloudtask.webhook.max-redirects` | `3` | Redirects followed (0 to 10) |
 
 The job's own `timeoutSeconds` (default 300) still applies on top of these limits.
+
+#### tasks.daily-digest
+
+Builds a summary of the job owner's own tasks and hands it to an `EmailSender`. It reads only the tasks of the user who submitted the job (`JobContext.ownerId()`, never a value from the payload). Soft-deleted tasks are not counted.
+
+```json
+{ "type": "tasks.daily-digest" }
+```
+
+The payload takes no fields: send `{}` or no payload. Any field, or a payload that is not an object, returns `400`.
+
+The message body lists the number of tasks per status (`TODO`, `IN_PROGRESS`, `COMPLETED`, `CANCELLED`) and an `Overdue` line. A task is overdue when it is `TODO` or `IN_PROGRESS` and its due date has passed.
+
+**Email.** The only `EmailSender` is `LoggingEmailSender`. It delivers nothing and logs the owner id and the length of the body, never the subject or the text. A real provider is out of scope, and users have no email address yet. Counts and message text are never logged. Delivery is at-least-once, so after a crash a user may get two digests.
+
+#### maintenance.cleanup
+
+Hard-deletes old data that belongs to the job owner.
+
+```json
+{ "type": "maintenance.cleanup", "payload": { "olderThanDays": 30 } }
+```
+
+| **Field** | **Rule** |
+|---|---|
+| `olderThanDays` | Whole number from 1 to 3650. Default 30 |
+| `scope` | `OWNER` (default) or `GLOBAL` |
+
+With `OWNER` the job deletes (a) the owner's soft-deleted tasks that were deleted more than N days ago, and (b) the attempts older than N days of the owner's finished jobs (`SUCCEEDED`, `DEAD`, `CANCELLED`, `UPSTREAM_FAILED`). It never touches another user's rows, and it keeps the attempts of a job that can still run.
+
+`GLOBAL` does the same for every user and needs `ROLE_ADMIN`. A user without it gets `403` at submit and no job is stored. A bad payload is answered with `400` first. The role is read from the database on every request, and the worker checks the owner's role again when the job runs, so a user who lost the role before it ran gets a `DEAD` job and nothing is deleted.
+
+Each delete is one SQL statement, so a very large backlog is removed in one go. A repeated run is harmless.
+
+**Handler summary**
+
+| **Type** | **Touches** | **Payload** |
+|---|---|---|
+| `demo.work` | Nothing (sleeps, optional Redis counters for tests) | `durationMs`, `failProbability`, `counterKey` |
+| `http.webhook` | The URL the owner names, after the address checks | `url`, `method`, `headers`, `body` |
+| `tasks.daily-digest` | Reads the owner's tasks | none |
+| `maintenance.cleanup` | Deletes the owner's old data (all users with `GLOBAL`, admin only) | `olderThanDays`, `scope` |
 
 
 ---

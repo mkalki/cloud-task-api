@@ -42,6 +42,18 @@ public class RequestContextProvider {
         );
     }
 
+    /** True when the authenticated user has ROLE_ADMIN. The role is read from the database on every request. */
+    public boolean isCurrentUserAdmin() {
+        Authentication authentication =
+                SecurityContextHolder.getContext().getAuthentication();
+
+        if (authentication == null || !authentication.isAuthenticated()) {
+            return false;
+        }
+        return authentication.getAuthorities().stream()
+                .anyMatch(authority -> "ROLE_ADMIN".equals(authority.getAuthority()));
+    }
+
     public RequestContext getContextForUser(Long userId) {
 
         String ipAddress = request.getRemoteAddr();
