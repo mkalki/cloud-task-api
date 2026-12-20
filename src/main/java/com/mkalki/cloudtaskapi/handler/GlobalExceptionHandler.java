@@ -6,6 +6,7 @@ import com.mkalki.cloudtaskapi.job.exception.IllegalJobTransitionException;
 import com.mkalki.cloudtaskapi.job.exception.InvalidJobRequestException;
 import com.mkalki.cloudtaskapi.job.exception.JobForbiddenException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotCancellableException;
+import com.mkalki.cloudtaskapi.job.exception.JobNotDeadException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotFoundException;
 import com.mkalki.cloudtaskapi.job.exception.PayloadTooLargeException;
 import org.springframework.http.HttpStatus;
@@ -135,6 +136,14 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(JobNotCancellableException.class)
     public ResponseEntity<String> handleJobNotCancellableException(
             JobNotCancellableException ex) {
+        return ResponseEntity
+                .status(HttpStatus.CONFLICT)
+                .body(ex.getMessage());
+    }
+
+    @ExceptionHandler(JobNotDeadException.class)
+    public ResponseEntity<String> handleJobNotDeadException(
+            JobNotDeadException ex) {
         return ResponseEntity
                 .status(HttpStatus.CONFLICT)
                 .body(ex.getMessage());
