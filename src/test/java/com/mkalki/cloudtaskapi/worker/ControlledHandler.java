@@ -36,6 +36,10 @@ class ControlledHandler implements JobHandler {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted");
         }
+        // {"fail": true} makes the run fail once the test opens the gate.
+        if (ctx.payload() != null && ctx.payload().path("fail").asBoolean(false)) {
+            throw new IllegalStateException("controlled failure");
+        }
     }
 
     boolean hasStarted(UUID jobId) {

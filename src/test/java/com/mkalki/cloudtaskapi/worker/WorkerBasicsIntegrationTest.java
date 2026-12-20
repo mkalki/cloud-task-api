@@ -53,8 +53,8 @@ class WorkerBasicsIntegrationTest extends WorkerTestSupport {
     }
 
     @Test
-    void aFailingHandlerMakesTheJobDeadWithTheErrorAndAFailedAttempt() throws Exception {
-        UUID id = submitJob("demo.work", 5, "{\"failProbability\": 1}");
+    void aFailingHandlerOnItsLastAttemptMakesTheJobDeadWithTheErrorAndAFailedAttempt() throws Exception {
+        UUID id = submitJob(token, "demo.work", 5, "{\"failProbability\": 1}", 300, 1);
         promoteAll();
         startWorker(props(1, 30_000));
 
@@ -70,7 +70,7 @@ class WorkerBasicsIntegrationTest extends WorkerTestSupport {
 
     @Test
     void aHandlerThatRunsPastTheTimeoutIsInterruptedAndRecordedAsTimeout() throws Exception {
-        UUID id = submitJob(token, "demo.work", 5, "{\"durationMs\": 20000}", 1);
+        UUID id = submitJob(token, "demo.work", 5, "{\"durationMs\": 20000}", 1, 1);
         promoteAll();
         startWorker(props(1, 30_000));
 

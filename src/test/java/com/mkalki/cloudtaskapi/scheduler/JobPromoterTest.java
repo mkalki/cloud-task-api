@@ -31,7 +31,8 @@ class JobPromoterTest {
     private final JobStateMachine stateMachine = mock(JobStateMachine.class);
     private final JobPromoter promoter = new JobPromoter(
             queue, repository, stateMachine,
-            new SchedulerProperties(true, Duration.ofSeconds(1), 100, Duration.ofSeconds(60), 500),
+            new SchedulerProperties(true, Duration.ofSeconds(1), 100, Duration.ofSeconds(60), 500,
+                    Duration.ofSeconds(5), 100),
             Clock.fixed(NOW, ZoneOffset.UTC));
 
     @Test
