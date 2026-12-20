@@ -505,7 +505,7 @@ Authorization: Bearer <JWT_TOKEN>
 
 ### Job Endpoints
 
-Jobs are background work items. A submitted job moves `PENDING` -> `QUEUED` when its run time arrives (scheduler), then `RUNNING` -> `SUCCEEDED` or `DEAD` when a worker runs it. Without a process in the `worker` role a job stays `QUEUED`. Retries and the reaper for crashed workers arrive in F4; until then any failure ends in `DEAD`. Job endpoints live under `/api/v1` like the others.
+Jobs are background work items. A submitted job moves `PENDING` -> `QUEUED` when its run time arrives (scheduler), then `RUNNING` -> `SUCCEEDED` when a worker runs it. A failed run goes back to `PENDING` with a backoff delay until its attempts are used up, then the job is `DEAD` (see "Reliability"). Without a process in the `worker` role a job stays `QUEUED`. Job endpoints live under `/api/v1` like the others.
 
 | **Method** | **Endpoint** | **Description** |
 |---|---|---|
@@ -560,6 +560,10 @@ Job settings (defaults shown):
 | **Method** | **Endpoint** | **Description** |
 |---|---|---|
 | GET | `/admin/workers` | Live workers (id, `startedAt`, `runningJobs`, `concurrency`, `lastHeartbeatAt`), oldest start first. `runningJobs` is the count at the worker's last heartbeat, so it can be a few seconds old |
+| GET | `/admin/jobs?status=DEAD&page=0&size=20` | Jobs of all users in one status (default `DEAD`, the dead-letter queue), most recently changed first. No payload. `size` 1 to 100 |
+| POST | `/admin/jobs/{id}/retry` | `DEAD` -> `PENDING`, `attempt` back to 0, runs now. `409` if the job is not `DEAD`, `404` if unknown |
+| DELETE | `/admin/jobs/{id}` | Permanently deletes a `DEAD` job and its attempts (`204`). `409` if the job is not `DEAD` |
+| GET | `/admin/queues` | Entries in `jobs:scheduled`, `jobs:ready` and `jobs:processing` |
 
 The admin role is set in the database (`update users set role = 'ADMIN' where username = '...'`). Registration always creates `USER`.
 
@@ -576,7 +580,8 @@ PostgreSQL is the source of truth. Redis holds two queues that can be rebuilt at
 - **Submit** commits the row, then adds the job to `jobs:scheduled`. If Redis is down the request still succeeds and the reconciler adds the job later.
 - **Promote** runs every `poll-interval`. One Lua script moves due jobs from `jobs:scheduled` to `jobs:ready`. The scheduler then runs `UPDATE ... WHERE status = 'PENDING'` to set `QUEUED`. Several scheduler instances may run at once; each job is moved once.
 - **Cancel** sets the row to `CANCELLED` first, then removes the job from Redis. A cancelled row is never promoted, even if the Redis removal failed.
-- **Reconcile** runs at startup and every `reconcile-interval`. It writes every `PENDING` row to `jobs:scheduled` and every `QUEUED` row that is in neither `jobs:ready` nor `jobs:processing` to `jobs:ready`. After `FLUSHALL` on Redis nothing is lost.
+- **Reconcile** runs at startup and every `reconcile-interval`. It writes every `PENDING` row to `jobs:scheduled` every `QUEUED` row that is in neither `jobs:ready` nor `jobs:processing` to `jobs:ready`, and every `RUNNING` row that is missing from `jobs:processing` back into it with the lease deadline stored in PostgreSQL. After `FLUSHALL` on Redis nothing is lost.
+- **Reap** runs every `reaper-interval` and recovers jobs whose worker vanished (see "Reliability").
 - Low-priority jobs can wait indefinitely while higher-priority jobs keep arriving. This is accepted.
 
 | **Property** | **Default** | **Meaning** |
@@ -586,6 +591,8 @@ PostgreSQL is the source of truth. Redis holds two queues that can be rebuilt at
 | `cloudtask.scheduler.promote-batch-size` | `100` | Most jobs moved per promote run |
 | `cloudtask.scheduler.reconcile-interval` | `PT60S` | Pause between reconcile runs |
 | `cloudtask.scheduler.reconcile-batch-size` | `500` | Rows read per page while reconciling |
+| `cloudtask.scheduler.reaper-interval` | `PT5S` | Pause between reaper runs |
+| `cloudtask.scheduler.reap-batch-size` | `100` | Most expired rows and most expired `jobs:processing` entries handled per reaper run |
 
 ### Worker
 
@@ -593,12 +600,12 @@ A process started with `SPRING_PROFILES_ACTIVE=worker` runs one worker (ADR 003)
 
 1. **Claim.** `claim.lua` takes the best id from `jobs:ready` and adds it to `jobs:processing` with score = now + lease, in one atomic step. Then one SQL update moves the row `QUEUED` -> `RUNNING` (`attempt` + 1, `locked_by`, `lease_expires_at`, `started_at`). If it changes no row (the job was cancelled, or is still `PENDING` because the promoter had not finished), the worker removes the id from `jobs:processing` and moves on. The reconciler brings a still-`PENDING` job back within its interval (60 s by default).
 2. **Lease.** While the handler runs, every `lease-ms / 3` the worker extends the deadline in Redis (`renew_lease.lua`, returns 1 or 0) and in the database. If either says the job is no longer held, the handler is interrupted and no result is reported.
-3. **Result.** `UPDATE ... WHERE id = ? AND status = 'RUNNING' AND attempt = ? AND locked_by = ?`. A run whose lease was lost or whose job was cancelled matches no row: its result is ignored, an attempt row with outcome `FENCED` is stored and the log says `fenced result ignored`. Success gives `SUCCEEDED`. Any failure or timeout gives `DEAD` with `last_error` (cut to 4 KB) until F4 adds retries.
-4. **Attempts.** Every run writes one `job_attempts` row: worker, start, end, outcome (`SUCCEEDED`, `FAILED`, `TIMEOUT`, `FENCED`), error, duration.
+3. **Result.** `UPDATE ... WHERE id = ? AND status = 'RUNNING' AND attempt = ? AND locked_by = ?`. A run whose lease was lost or whose job was cancelled matches no row: its result is ignored, an attempt row with outcome `FENCED` is stored and the log says `fenced result ignored`. Success gives `SUCCEEDED`. A failure or timeout is handed to the failure service, which retries or kills the job (see "Reliability"); `last_error` is cut to 4 KB.
+4. **Attempts.** Every run writes one `job_attempts` row: worker, start, end, outcome (`SUCCEEDED`, `FAILED`, `TIMEOUT`, `WORKER_LOST`, `FENCED`), error, duration.
 5. **Timeout.** The handler runs in a `Future`. After `timeoutSeconds` it is cancelled with an interrupt and the attempt is `TIMEOUT`. Java cannot kill a thread: a handler that ignores interrupts keeps running. The fence still rejects its late result, and the lease runs out because the worker stops renewing it.
 6. **Delivery is at-least-once.** A job can run twice after a crash or a lost lease, so handlers must be idempotent.
 
-A worker takes a job only when it has a free slot, so a queue of 1000 jobs does not pile up inside one worker. When the queue is empty it polls every `poll-min-ms`, backing off to `poll-max-ms`. On shutdown it stops claiming and waits up to `shutdown-grace` (30 s by default) for running jobs; leases keep being renewed during that wait. Jobs still running afterwards are interrupted and report nothing: their row stays `RUNNING` until the lease expires (the reaper that recovers them arrives in F4).
+A worker takes a job only when it has a free slot, so a queue of 1000 jobs does not pile up inside one worker. When the queue is empty it polls every `poll-min-ms`, backing off to `poll-max-ms`. On shutdown it stops claiming and waits up to `shutdown-grace` (30 s by default) for running jobs; leases keep being renewed during that wait. Jobs still running afterwards are interrupted and report nothing: their row stays `RUNNING` until the lease expires and the reaper recovers them.
 
 | **Property** | **Default** | **Meaning** |
 |---|---|---|
@@ -642,9 +649,59 @@ docker compose kill worker                       # crash: running jobs stay RUNN
 
 **Graceful shutdown.** SIGTERM stops claiming, waits up to `shutdown-grace` for running jobs, then leaves the rest `RUNNING` with no result. In a local test, `docker compose stop worker` with two 12 s jobs running took 9 s and both ended `SUCCEEDED`.
 
-**After `docker compose kill worker`.** In a local test with 8 long jobs on two workers, the killed worker left the admin list about 10 s later (heartbeat TTL). Its 4 jobs stayed `RUNNING` with an expired lease and an entry in `jobs:processing`, and nothing moved them. That is the gap the F4 reaper closes. Until F4, a killed worker's jobs need a manual fix.
+**After `docker compose kill worker`.** The killed worker leaves the admin list about 10 s later (heartbeat TTL). Its jobs stay `RUNNING` until their lease (30 s) expires; the reaper then records `WORKER_LOST` and the job runs again on another worker. See "Reliability" for the commands.
 
 **EC2.** CD starts one worker replica (`--scale worker=1`) and waits for both `/actuator/health` on the app and the worker container's health check. Check the memory limits against your instance size. The worker is not scraped by Prometheus yet (F7).
+
+### Reliability
+
+Failures are retried, hopeless jobs end in a queryable dead-letter queue, and the jobs of a crashed worker are taken over by another one (ADR 006, ADR 007). Delivery stays at-least-once: a recovered job can run twice, so handlers must be idempotent.
+
+**Retry.** One class decides what happens to a failed run (`JobFailureService`), and it writes through `JobStateMachine` with the same fence as a success (`WHERE id = ? AND status = 'RUNNING' AND attempt = ? AND locked_by = ?`).
+
+- A `PermanentJobFailure` (for example an HTTP 4xx from `http.webhook`) or a missing handler makes the job `DEAD` at once.
+- Any other failure, and a timeout, makes the job `PENDING` again if `attempt < maxAttempts`, with `run_at = now + delay`. The delay is computed from the attempt that just failed. After the commit the job is put in `jobs:scheduled`; if Redis is down the reconciler repairs it.
+- Otherwise the job is `DEAD`. `maxAttempts` 1 means no retry; 3 (the default) gives three attempt rows.
+- A job cancelled while it runs is never retried: the failure is fenced and recorded as `FENCED`. A job waiting for its retry delay can still be cancelled.
+
+**Backoff.** Full jitter: the wait after failed attempt `n` is a random value between 0 and `min(max-delay, base-delay * 2^(n-1))`. With the defaults the ceilings are 2 s, 4 s, 8 s, 16 s and so on up to 5 minutes. The random part keeps jobs that failed together from coming back together (ADR 007).
+
+| **Property** | **Default** | **Meaning** |
+|---|---|---|
+| `cloudtask.jobs.retry.base-delay` | `2s` | Longest wait after the first failure |
+| `cloudtask.jobs.retry.max-delay` | `5m` | Cap of the doubling. Not below `base-delay` |
+
+**Dead-letter queue.** A dead job is a row with `status = 'DEAD'` in PostgreSQL, with `last_error` and all its attempts. There is no separate Redis structure (ADR 006). Administrators (`ROLE_ADMIN`, every call audited) use:
+
+- `GET /api/v1/admin/jobs?status=DEAD` lists dead jobs of all owners, paged, without payloads.
+- `POST /api/v1/admin/jobs/{id}/retry` sets `PENDING`, `attempt = 0`, `run_at = now` and enqueues the job. The old attempt rows stay as history, and the new run's attempts start again at `attempt_no` 1. `GET /jobs/{id}` lists attempts by start time, so the order is the order they happened. A retry does not count against `cloudtask.jobs.max-active-per-user`: the cap limits what a user submits, and an operator action must not fail because the owner is at the cap.
+- `DELETE /api/v1/admin/jobs/{id}` removes a `DEAD` job and its attempts. Any other status returns `409`, so a job that may still run is never deleted.
+- `GET /api/v1/admin/queues` returns the sizes of `jobs:scheduled`, `jobs:ready` and `jobs:processing`.
+
+The audit actions are `ADMIN_JOBS_VIEWED`, `ADMIN_JOB_RETRIED`, `ADMIN_JOB_DELETED` and `ADMIN_QUEUES_VIEWED` (migration V13).
+
+**Reaper.** The scheduler role runs it every `reaper-interval` (5 s). Every change is a conditional SQL update, so any number of scheduler instances may run it at once.
+
+1. Rows that are `RUNNING` with an expired `lease_expires_at` are recovered: one `WORKER_LOST` attempt row (`started_at` from the job row, duration up to now), then the retry or dead rule above. The update also requires the lease to still be expired, so a lease renewed a moment ago is left alone. Two reapers on one job produce one attempt row and one retry. This works even if Redis lost `jobs:processing`.
+2. Entries of `jobs:processing` whose deadline passed are checked against the row. `QUEUED` (a worker died between its Redis claim and its database claim): back to `jobs:ready`. `RUNNING` with a valid database lease: the row is left alone and only the stale entry is removed. Finished, missing or `PENDING`: the entry is junk and is removed. Removal is one Lua script that re-checks the deadline (`remove_expired.lua`), so a lease renewed in between is never deleted.
+
+The late result of a worker that was presumed dead is rejected by the fence (attempt number and worker id) and stored as `FENCED`. After a Redis wipe the reconciler also restores the `jobs:processing` entry of every `RUNNING` row from its database lease, so a live worker's next renewal succeeds.
+
+**Recovery time.** A job of a killed worker runs again within about lease (30 s) + reaper interval (5 s) + its retry delay (up to 2 s for the first retry).
+
+**Try it** (needs `.env` with the database and JWT settings, and an admin user):
+
+```bash
+docker compose up -d --build --scale worker=2
+# register and log in, then set TOKEN; make the user an admin for the admin calls
+for i in $(seq 8); do curl -s -X POST localhost:8080/api/v1/jobs -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"type":"demo.work","payload":{"durationMs":40000},"timeoutSeconds":120}'; done
+docker kill $(docker compose ps -q worker | head -n 1)
+curl -s localhost:8080/api/v1/jobs/<id> -H "Authorization: Bearer $TOKEN"    # attempts: WORKER_LOST then SUCCEEDED
+```
+
+The measured run is in the pull request.
+
 
 ### Handlers
 
@@ -675,7 +732,7 @@ Calls a URL on behalf of the job owner.
 
 Unknown payload fields are rejected.
 
-**Result.** `2xx` succeeds. `408`, `429`, `5xx` and network failures (timeout, connection refused) are retryable failures. Any other status, a redirect without a `Location`, and a refused request are permanent failures. Until F4 adds retries, every failure ends in `DEAD` and `last_error` says which kind it was. Delivery is at-least-once, so the receiver may see the same call twice: send an `X-Request-Id` header and ignore repeats.
+**Result.** `2xx` succeeds. `408`, `429`, `5xx` and network failures (timeout, connection refused) are retryable failures: the job is retried with backoff until `maxAttempts` is used up. Any other status, a redirect without a `Location`, and a refused request are permanent failures: the job is `DEAD` after one attempt. `last_error` says which kind it was. Delivery is at-least-once, so the receiver may see the same call twice: send an `X-Request-Id` header and ignore repeats.
 
 **SSRF protection.** The webhook handler runs inside our network, so it must not be a way to reach internal services or the cloud metadata address.
 
@@ -1242,7 +1299,7 @@ CloudTask v3 evolves the API into a distributed job orchestrator, delivered one 
 | F1 | Job domain and submission API |
 | F2 | Redis scheduler: delayed and priority jobs, reconciler |
 | F3 | Worker runtime: atomic claim, leases, built-in handlers |
-| F4 | Retries with backoff, dead-letter queue, crash recovery |
+| F4 | Retries with backoff, dead-letter queue, crash recovery (done, see "Reliability") |
 | F5 | Workflows (DAGs) |
 | F6 | Real-time dashboard (WebSocket) |
 | F7 | Observability: job metrics and Grafana panels |
