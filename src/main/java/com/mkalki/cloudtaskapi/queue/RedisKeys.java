@@ -19,6 +19,9 @@ public final class RedisKeys {
 
     public static final int MAX_PRIORITY = 9;
 
+    /** SCAN pattern that matches every worker heartbeat key and nothing else. */
+    public static final String WORKER_HEARTBEAT_PATTERN = "worker:*:hb";
+
     /** 10^14 is larger than any epoch-millisecond value, and 9 * 10^14 is below 2^53. */
     public static final long PRIORITY_STEP = 100_000_000_000_000L;
 
@@ -27,6 +30,14 @@ public final class RedisKeys {
 
     public static String scheduledMember(int priority, UUID jobId) {
         return priority + ":" + jobId;
+    }
+
+    /**
+     * String with a TTL. Value = JSON of the worker's status. A live worker rewrites it every few
+     * seconds; a crashed worker's key expires. For display only: recovery uses job leases.
+     */
+    public static String workerHeartbeat(String workerId) {
+        return "worker:" + workerId + ":hb";
     }
 
     /** A lower score is served first: higher priority wins, then the earlier due time. */

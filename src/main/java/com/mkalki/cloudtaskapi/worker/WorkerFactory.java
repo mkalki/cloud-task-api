@@ -21,6 +21,7 @@ public class WorkerFactory {
     private final JobRunService runService;
     private final JobRepository jobRepository;
     private final JobHandlerRegistry registry;
+    private final WorkerHeartbeats heartbeats;
     private final Clock clock;
 
     public WorkerFactory(
@@ -29,6 +30,7 @@ public class WorkerFactory {
             JobRunService runService,
             JobRepository jobRepository,
             JobHandlerRegistry registry,
+            WorkerHeartbeats heartbeats,
             Clock clock
     ) {
         this.properties = properties;
@@ -36,6 +38,7 @@ public class WorkerFactory {
         this.runService = runService;
         this.jobRepository = jobRepository;
         this.registry = registry;
+        this.heartbeats = heartbeats;
         this.clock = clock;
     }
 
@@ -45,6 +48,7 @@ public class WorkerFactory {
 
     /** A new worker with its own id and the given settings. It is not started. */
     public Worker create(WorkerProperties custom) {
-        return new Worker(WorkerIds.newId(), custom, queueService, runService, jobRepository, registry, clock);
+        return new Worker(
+                WorkerIds.newId(), custom, queueService, runService, jobRepository, registry, heartbeats, clock);
     }
 }
