@@ -63,7 +63,13 @@ abstract class WorkerTestSupport extends JobApiTestSupport {
 
     /** concurrency jobs at a time, the given lease, and fast polling so tests stay quick. */
     protected static WorkerProperties props(int concurrency, long leaseMs) {
-        return new WorkerProperties(true, concurrency, leaseMs, 20, 100);
+        return props(concurrency, leaseMs, Duration.ofSeconds(5));
+    }
+
+    /** Like {@link #props(int, long)} with a chosen shutdown grace period. */
+    protected static WorkerProperties props(int concurrency, long leaseMs, Duration shutdownGrace) {
+        return new WorkerProperties(
+                true, concurrency, leaseMs, 20, 100, shutdownGrace, Duration.ofMillis(100), Duration.ofSeconds(2));
     }
 
     protected Worker startWorker(WorkerProperties properties) {
