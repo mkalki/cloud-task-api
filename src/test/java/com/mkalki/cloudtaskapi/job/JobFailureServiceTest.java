@@ -1,6 +1,7 @@
 package com.mkalki.cloudtaskapi.job;
 
 import com.mkalki.cloudtaskapi.queue.QueueService;
+import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import com.mkalki.cloudtaskapi.workflow.WorkflowProgress;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -44,6 +45,7 @@ class JobFailureServiceTest {
     private final JobAttemptRepository attempts = mock(JobAttemptRepository.class);
     private final JobStateMachine stateMachine = mock(JobStateMachine.class);
     private final QueueService queue = mock(QueueService.class);
+    private final JobEventPublisher events = mock(JobEventPublisher.class);
     // Standalone jobs only: the job repository mock answers Optional.empty() for the workflow id.
     private final JobFailureService service = new JobFailureService(
             attempts,
@@ -53,7 +55,8 @@ class JobFailureServiceTest {
             new RetryPolicy(Duration.ofSeconds(2), Duration.ofMinutes(5), HIGHEST),
             queue,
             Clock.fixed(NOW, ZoneOffset.UTC),
-            mock(PlatformTransactionManager.class));
+            mock(PlatformTransactionManager.class),
+            events);
 
     private final UUID id = UUID.randomUUID();
 
@@ -91,6 +94,19 @@ class JobFailureServiceTest {
         verify(stateMachine, never()).retryIfOwned(any(), anyInt(), anyString(), any(), any(), any());
         verify(queue).release(id);
         verify(queue, never()).enqueueScheduled(any(), anyInt(), anyLong());
+        verify(events).publish(id, JobStatus.DEAD);
+    }
+
+    @Test
+    void aRetryPublishesPendingAndAFencedFailurePublishesNothing() {
+        when(stateMachine.retryIfOwned(eq(id), eq(1), eq("w1"), any(), any(), eq(NOW))).thenReturn(true);
+        service.recordFailure(run(1, 3), JobAttemptOutcome.FAILED, "boom", false);
+        verify(events).publish(id, JobStatus.PENDING);
+
+        UUID fenced = UUID.randomUUID();
+        service.recordFailure(new FailedRun(fenced, "demo.work", 1, 3, 7, "w1", STARTED),
+                JobAttemptOutcome.FAILED, "boom", false);
+        verify(events, never()).publish(eq(fenced), any());
     }
 
     @Test

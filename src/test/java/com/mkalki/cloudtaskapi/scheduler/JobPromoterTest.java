@@ -4,6 +4,7 @@ import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobStateMachine;
 import com.mkalki.cloudtaskapi.job.JobStatus;
 import com.mkalki.cloudtaskapi.queue.QueueService;
+import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
@@ -29,11 +30,13 @@ class JobPromoterTest {
     private final QueueService queue = mock(QueueService.class);
     private final JobRepository repository = mock(JobRepository.class);
     private final JobStateMachine stateMachine = mock(JobStateMachine.class);
+    private final JobEventPublisher events = mock(JobEventPublisher.class);
     private final JobPromoter promoter = new JobPromoter(
             queue, repository, stateMachine,
             new SchedulerProperties(true, Duration.ofSeconds(1), 100, Duration.ofSeconds(60), 500,
                     Duration.ofSeconds(5), 100),
-            Clock.fixed(NOW, ZoneOffset.UTC));
+            Clock.fixed(NOW, ZoneOffset.UTC),
+            events);
 
     @Test
     void aFailureOnOneJobDoesNotStopTheOthers() {
@@ -47,6 +50,20 @@ class JobPromoterTest {
         assertThat(promoter.promoteDue()).containsExactly(fine);
 
         verify(queue, never()).remove(any());
+        verify(events).publish(fine, JobStatus.QUEUED);
+        verify(events, never()).publish(eq(broken), any());
+    }
+
+    @Test
+    void noEventIsPublishedWhenTheConditionalUpdateChangesNoRow() {
+        UUID id = UUID.randomUUID();
+        when(queue.promoteDue(NOW.toEpochMilli(), 100)).thenReturn(List.of(id));
+        when(stateMachine.transitionIf(id, JobStatus.PENDING, JobStatus.QUEUED, NOW)).thenReturn(false);
+        when(repository.findStatusById(id)).thenReturn(Optional.of(JobStatus.QUEUED));
+
+        promoter.promoteDue();
+
+        verify(events, never()).publish(any(), any());
     }
 
     @Test
