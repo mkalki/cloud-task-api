@@ -34,7 +34,7 @@ jobs:
             git reset --hard origin/main
 
             echo "Cleaning up disk space on EC2..."
-            docker system prune -af --volumes || true
+            docker system prune -af || true
             docker image prune -af || true
             sudo rm -rf /tmp/* || true
 
@@ -89,7 +89,7 @@ jobs:
 
             echo "Waiting for application health check..."
             for i in {1..24}; do
-              if curl -fsS http://localhost:8080/actuator/health; then
+              if curl -fsS http://localhost:8081/actuator/health; then
                 echo
                 echo "Application is healthy"
                 break
