@@ -251,6 +251,18 @@ public interface JobRepository extends JpaRepository<Job, UUID>, JpaSpecificatio
 
     List<Job> findByWorkflowIdOrderByWorkflowKeyAsc(UUID workflowId);
 
+    /** What a job event needs (F6). Never reads the payload or the error text. */
+    @Query("""
+            select j.id as id, j.workflowId as workflowId, j.ownerId as ownerId, j.type as type, j.attempt as attempt
+              from Job j
+             where j.id in :ids
+            """)
+    List<JobEventView> findEventViewsByIdIn(@Param("ids") Collection<UUID> ids);
+
+    /** The ids among {@code ids} that are in {@code status} right now. */
+    @Query("select j.id from Job j where j.id in :ids and j.status = :status")
+    List<UUID> findIdsByIdInAndStatus(@Param("ids") Collection<UUID> ids, @Param("status") JobStatus status);
+
     @Query("select j.id from Job j where j.workflowId = :workflowId and j.status in :statuses")
     List<UUID> findIdsByWorkflowIdAndStatusIn(
             @Param("workflowId") UUID workflowId, @Param("statuses") Collection<JobStatus> statuses);

@@ -17,6 +17,12 @@ public final class RedisKeys {
     /** ZSET. Member jobId, score = lease deadline in epoch milliseconds (written from F3 on). */
     public static final String PROCESSING = "jobs:processing";
 
+    /**
+     * Pub/Sub channel (not a key). Every JVM publishes job status changes here; each API instance listens
+     * and forwards them to WebSocket clients. Fire-and-forget: a message nobody hears is gone.
+     */
+    public static final String JOB_EVENTS = "job-events";
+
     public static final int MAX_PRIORITY = 9;
 
     /** SCAN pattern that matches every worker heartbeat key and nothing else. */

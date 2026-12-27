@@ -37,7 +37,12 @@ public class SecurityConfig {
                                 "/swagger-ui/**",
                                 "/v3/api-docs/**",
                                 "/actuator/health",
-                                "/actuator/prometheus"
+                                "/actuator/prometheus",
+                                // The page holds no data; it asks for a token. The WebSocket handshake carries no
+                                // Authorization header (browsers cannot set one), so the JWT is checked on the STOMP
+                                // CONNECT frame instead (StompAuthInterceptor).
+                                "/dashboard.html",
+                                "/ws", "/ws/**"
                         ).permitAll()
 
                         .requestMatchers(HttpMethod.DELETE, "/api/v1/tasks/**")
