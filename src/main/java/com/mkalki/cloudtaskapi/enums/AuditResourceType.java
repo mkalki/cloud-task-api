@@ -6,5 +6,6 @@ public enum AuditResourceType {
     USER,
     JOB,
     WORKER,
-    QUEUE
+    QUEUE,
+    WORKFLOW
 }
