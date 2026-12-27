@@ -5,10 +5,14 @@ import com.mkalki.cloudtaskapi.job.exception.ActiveJobLimitExceededException;
 import com.mkalki.cloudtaskapi.job.exception.IllegalJobTransitionException;
 import com.mkalki.cloudtaskapi.job.exception.InvalidJobRequestException;
 import com.mkalki.cloudtaskapi.job.exception.JobForbiddenException;
+import com.mkalki.cloudtaskapi.job.exception.JobInWorkflowException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotCancellableException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotDeadException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotFoundException;
 import com.mkalki.cloudtaskapi.job.exception.PayloadTooLargeException;
+import com.mkalki.cloudtaskapi.workflow.exception.WorkflowCycleException;
+import com.mkalki.cloudtaskapi.workflow.exception.WorkflowFinishedException;
+import com.mkalki.cloudtaskapi.workflow.exception.WorkflowNotFoundException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
@@ -144,6 +148,38 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(JobNotDeadException.class)
     public ResponseEntity<String> handleJobNotDeadException(
             JobNotDeadException ex) {
+        return ResponseEntity
+                .status(HttpStatus.CONFLICT)
+                .body(ex.getMessage());
+    }
+
+    @ExceptionHandler(JobInWorkflowException.class)
+    public ResponseEntity<String> handleJobInWorkflowException(
+            JobInWorkflowException ex) {
+        return ResponseEntity
+                .status(HttpStatus.CONFLICT)
+                .body(ex.getMessage());
+    }
+
+    @ExceptionHandler(WorkflowNotFoundException.class)
+    public ResponseEntity<String> handleWorkflowNotFoundException(
+            WorkflowNotFoundException ex) {
+        return ResponseEntity
+                .status(HttpStatus.NOT_FOUND)
+                .body(ex.getMessage());
+    }
+
+    @ExceptionHandler(WorkflowCycleException.class)
+    public ResponseEntity<String> handleWorkflowCycleException(
+            WorkflowCycleException ex) {
+        return ResponseEntity
+                .status(HttpStatus.UNPROCESSABLE_ENTITY)
+                .body(ex.getMessage());
+    }
+
+    @ExceptionHandler(WorkflowFinishedException.class)
+    public ResponseEntity<String> handleWorkflowFinishedException(
+            WorkflowFinishedException ex) {
         return ResponseEntity
                 .status(HttpStatus.CONFLICT)
                 .body(ex.getMessage());

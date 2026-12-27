@@ -1,6 +1,7 @@
 package com.mkalki.cloudtaskapi.job;
 
 import com.mkalki.cloudtaskapi.queue.QueueService;
+import com.mkalki.cloudtaskapi.workflow.WorkflowProgress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -10,6 +11,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -34,7 +36,9 @@ public class JobFailureService {
     public static final int MAX_ERROR_CHARS = 4096;
 
     private final JobAttemptRepository attemptRepository;
+    private final JobRepository jobRepository;
     private final JobStateMachine stateMachine;
+    private final WorkflowProgress workflowProgress;
     private final RetryPolicy retryPolicy;
     private final QueueService queueService;
     private final Clock clock;
@@ -42,14 +46,18 @@ public class JobFailureService {
 
     public JobFailureService(
             JobAttemptRepository attemptRepository,
+            JobRepository jobRepository,
             JobStateMachine stateMachine,
+            WorkflowProgress workflowProgress,
             RetryPolicy retryPolicy,
             QueueService queueService,
             Clock clock,
             PlatformTransactionManager transactionManager
     ) {
         this.attemptRepository = attemptRepository;
+        this.jobRepository = jobRepository;
         this.stateMachine = stateMachine;
+        this.workflowProgress = workflowProgress;
         this.retryPolicy = retryPolicy;
         this.queueService = queueService;
         this.clock = clock;
@@ -71,6 +79,10 @@ public class JobFailureService {
         Instant retryAt = dead ? null : now.plus(retryPolicy.delay(run.attempt()));
 
         FailureResult result = transactionTemplate.execute(status -> {
+            // A DEAD job of a workflow changes its descendants too: lock the workflow first (WorkflowProgress.lock).
+            Optional<UUID> workflowId = dead ? jobRepository.findWorkflowIdById(run.jobId()) : Optional.empty();
+            workflowId.ifPresent(workflowProgress::lock);
+
             boolean accepted = dead
                     ? stateMachine.transitionIfOwned(
                             run.jobId(), run.attempt(), run.workerId(), JobStatus.DEAD, storedError, now)
@@ -82,6 +94,9 @@ public class JobFailureService {
                 return FailureResult.FENCED;
             }
             attemptRepository.save(attemptRow(run, now, outcome, storedError));
+            if (workflowId.isPresent()) {
+                workflowProgress.parentDied(run.jobId(), now);
+            }
             return dead ? FailureResult.DEAD : FailureResult.RETRY_SCHEDULED;
         });
 
@@ -123,7 +138,11 @@ public class JobFailureService {
                 + (workerId == null ? "" : " (workerId=" + workerId + ")");
         Instant startedAt = job.getStartedAt() != null ? job.getStartedAt() : now;
 
+        boolean deadInWorkflow = dead && job.getWorkflowId() != null;
         Boolean recovered = transactionTemplate.execute(status -> {
+            if (deadInWorkflow) {
+                workflowProgress.lock(job.getWorkflowId());
+            }
             boolean accepted = stateMachine.transitionIfLeaseExpired(
                     job.getId(), attempt, workerId, dead ? JobStatus.DEAD : JobStatus.PENDING, error, runAt, now);
             if (accepted) {
@@ -131,6 +150,9 @@ public class JobFailureService {
                 attemptRepository.save(new JobAttempt(
                         job.getId(), attempt, workerId, startedAt, now,
                         JobAttemptOutcome.WORKER_LOST, error, durationMs));
+                if (deadInWorkflow) {
+                    workflowProgress.parentDied(job.getId(), now);
+                }
             }
             return accepted;
         });

@@ -10,6 +10,7 @@ import com.mkalki.cloudtaskapi.job.dto.JobResponse;
 import com.mkalki.cloudtaskapi.job.dto.JobSummaryResponse;
 import com.mkalki.cloudtaskapi.job.exception.ActiveJobLimitExceededException;
 import com.mkalki.cloudtaskapi.job.exception.InvalidJobRequestException;
+import com.mkalki.cloudtaskapi.job.exception.JobInWorkflowException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotCancellableException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotFoundException;
 import com.mkalki.cloudtaskapi.job.handler.SubmitContext;
@@ -180,6 +181,11 @@ public class JobService {
     private JobResponse cancelInTransaction(UUID id) {
         for (int i = 0; i < MAX_CANCEL_ATTEMPTS; i++) {
             Job job = findOwnedJob(id);
+            if (job.getWorkflowId() != null) {
+                // Its children would wait forever for a parent that never succeeds.
+                throw new JobInWorkflowException("Job belongs to workflow " + job.getWorkflowId()
+                        + ". Cancel the workflow instead: POST /api/v1/workflows/" + job.getWorkflowId() + "/cancel");
+            }
             JobStatus previous = job.getStatus();
 
             if (previous == JobStatus.CANCELLED) {

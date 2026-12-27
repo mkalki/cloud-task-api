@@ -6,10 +6,13 @@ import com.mkalki.cloudtaskapi.enums.AuditAction;
 import com.mkalki.cloudtaskapi.enums.AuditResourceType;
 import com.mkalki.cloudtaskapi.job.dto.AdminJobResponse;
 import com.mkalki.cloudtaskapi.job.exception.InvalidJobRequestException;
+import com.mkalki.cloudtaskapi.job.exception.JobInWorkflowException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotDeadException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotFoundException;
 import com.mkalki.cloudtaskapi.queue.QueueService;
 import com.mkalki.cloudtaskapi.service.AuditService;
+import com.mkalki.cloudtaskapi.workflow.ReadyJob;
+import com.mkalki.cloudtaskapi.workflow.WorkflowProgress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Profile;
@@ -23,6 +26,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -45,6 +49,7 @@ public class AdminJobService {
 
     private final JobRepository jobRepository;
     private final JobStateMachine stateMachine;
+    private final WorkflowProgress workflowProgress;
     private final QueueService queueService;
     private final AuditService auditService;
     private final ObjectMapper objectMapper;
@@ -54,6 +59,7 @@ public class AdminJobService {
     public AdminJobService(
             JobRepository jobRepository,
             JobStateMachine stateMachine,
+            WorkflowProgress workflowProgress,
             QueueService queueService,
             AuditService auditService,
             ObjectMapper objectMapper,
@@ -62,6 +68,7 @@ public class AdminJobService {
     ) {
         this.jobRepository = jobRepository;
         this.stateMachine = stateMachine;
+        this.workflowProgress = workflowProgress;
         this.queueService = queueService;
         this.auditService = auditService;
         this.objectMapper = objectMapper;
@@ -99,14 +106,24 @@ public class AdminJobService {
      */
     public AdminJobResponse retry(UUID id) {
         Instant now = clock.instant();
-        AdminJobResponse response = transactionTemplate.execute(tx -> {
+        Retried retried = transactionTemplate.execute(tx -> {
             Job before = find(id);
+            UUID workflowId = before.getWorkflowId();
+            if (workflowId != null) {
+                // Its UPSTREAM_FAILED descendants re-open too: lock the workflow first (WorkflowProgress.lock).
+                workflowProgress.lock(workflowId);
+            }
             if (!stateMachine.reopen(id, now)) {
                 throw new JobNotDeadException("Job is " + currentStatus(id) + ", only a DEAD job can be retried");
             }
+            List<ReadyJob> ready = workflowId == null
+                    ? List.of()
+                    : workflowProgress.reopenDescendants(workflowId, id, now);
             auditService.log(AuditAction.ADMIN_JOB_RETRIED, AuditResourceType.JOB, null, changesFor(before));
-            return toResponse(find(id));
+            return new Retried(toResponse(find(id)), ready);
         });
+        AdminJobResponse response = retried.response();
+        workflowProgress.enqueue(retried.ready());
 
         log.info("job retried by admin jobId={} type={} attempt={}", response.id(), response.type(), response.attempt());
         try {
@@ -123,6 +140,11 @@ public class AdminJobService {
     public void delete(UUID id) {
         transactionTemplate.executeWithoutResult(tx -> {
             Job job = find(id);
+            if (job.getWorkflowId() != null) {
+                // Its descendants would lose a parent and the workflow its history. Retry it instead.
+                throw new JobInWorkflowException("Job belongs to workflow " + job.getWorkflowId()
+                        + " and cannot be deleted on its own");
+            }
             if (jobRepository.deleteByIdIfStatus(id, JobStatus.DEAD) != 1) {
                 throw new JobNotDeadException("Job is " + currentStatus(id) + ", only a DEAD job can be deleted");
             }
@@ -146,6 +168,10 @@ public class AdminJobService {
         changes.put("ownerId", job.getOwnerId());
         changes.put("type", job.getType());
         return changes;
+    }
+
+    /** @param ready workflow descendants that became PENDING, enqueued after the commit */
+    private record Retried(AdminJobResponse response, List<ReadyJob> ready) {
     }
 
     private AdminJobResponse toResponse(Job job) {

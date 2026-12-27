@@ -9,6 +9,7 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -241,4 +242,137 @@ public interface JobRepository extends JpaRepository<Job, UUID>, JpaSpecificatio
     /** RUNNING rows whose lease ran out, oldest first. The reaper's main query (index idx_jobs_running_lease). */
     List<Job> findByStatusAndLeaseExpiresAtBeforeOrderByLeaseExpiresAtAsc(
             JobStatus status, Instant before, Limit limit);
+
+    // ---------- workflows (F5) ----------
+
+    /** Empty for a standalone job. The workflow of a job never changes, so no lock is needed to read it. */
+    @Query("select j.workflowId from Job j where j.id = :id")
+    Optional<UUID> findWorkflowIdById(@Param("id") UUID id);
+
+    List<Job> findByWorkflowIdOrderByWorkflowKeyAsc(UUID workflowId);
+
+    @Query("select j.id from Job j where j.workflowId = :workflowId and j.status in :statuses")
+    List<UUID> findIdsByWorkflowIdAndStatusIn(
+            @Param("workflowId") UUID workflowId, @Param("statuses") Collection<JobStatus> statuses);
+
+    /** The children among {@code ids} that are in {@code status} and wait for exactly {@code pendingParents} parents. */
+    List<QueueEntry> findByIdInAndStatusAndPendingParents(Collection<UUID> ids, JobStatus status, int pendingParents);
+
+    /**
+     * One page of BLOCKED jobs whose parents have all succeeded, for the reconciler. Normally empty: a job reaches 0
+     * in the same transaction that makes it PENDING. Literals, not parameters, so idx_jobs_blocked_ready is used.
+     */
+    @Query(value = """
+            select id from jobs
+             where status = 'BLOCKED' and pending_parents = 0 and id > :afterId
+             order by id
+             limit :limit
+            """, nativeQuery = true)
+    List<UUID> findBlockedReadyIds(@Param("afterId") UUID afterId, @Param("limit") int limit);
+
+    /**
+     * A parent succeeded: each of its BLOCKED children waits for one parent fewer. Only BLOCKED rows with a positive
+     * counter change, so a cancelled child is left alone. Call it through {@link JobStateMachine#parentSucceeded} only.
+     */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update Job j
+               set j.pendingParents = j.pendingParents - 1,
+                   j.updatedAt = :now,
+                   j.version = j.version + 1
+             where j.id in :ids
+               and j.status = :status
+               and j.pendingParents > 0
+            """)
+    int decrementPendingParents(
+            @Param("ids") Collection<UUID> ids,
+            @Param("status") JobStatus status,
+            @Param("now") Instant now);
+
+    /**
+     * BLOCKED to PENDING once no parent is left, runnable now. Call it through {@link JobStateMachine#unblock} only.
+     */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update Job j
+               set j.status = :to,
+                   j.runAt = :now,
+                   j.updatedAt = :now,
+                   j.version = j.version + 1
+             where j.id = :id
+               and j.status = :from
+               and j.pendingParents = 0
+            """)
+    int unblockIfReady(
+            @Param("id") UUID id,
+            @Param("from") JobStatus from,
+            @Param("to") JobStatus to,
+            @Param("now") Instant now);
+
+    /**
+     * A parent died: these BLOCKED descendants can never run. Call it through
+     * {@link JobStateMachine#markUpstreamFailed} only.
+     */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update Job j
+               set j.status = :to,
+                   j.updatedAt = :now,
+                   j.finishedAt = :now,
+                   j.version = j.version + 1
+             where j.id in :ids
+               and j.status = :from
+            """)
+    int updateStatusIfCurrentIn(
+            @Param("ids") Collection<UUID> ids,
+            @Param("from") JobStatus from,
+            @Param("to") JobStatus to,
+            @Param("now") Instant now);
+
+    /**
+     * Admin retry of a dead ancestor: an UPSTREAM_FAILED job waits again, for {@code pendingParents} parents.
+     * Call it through {@link JobStateMachine#reblock} only.
+     */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update Job j
+               set j.status = :to,
+                   j.pendingParents = :pendingParents,
+                   j.updatedAt = :now,
+                   j.finishedAt = null,
+                   j.version = j.version + 1
+             where j.id = :id
+               and j.status = :from
+            """)
+    int reblockIfCurrent(
+            @Param("id") UUID id,
+            @Param("from") JobStatus from,
+            @Param("to") JobStatus to,
+            @Param("pendingParents") int pendingParents,
+            @Param("now") Instant now);
+
+    /**
+     * Workflow cancel: every job of the workflow that has not finished becomes CANCELLED.
+     * Call it through {@link JobStateMachine#cancelWorkflow} only.
+     */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update Job j
+               set j.status = :to,
+                   j.updatedAt = :now,
+                   j.finishedAt = :now,
+                   j.version = j.version + 1
+             where j.workflowId = :workflowId
+               and j.status in :from
+            """)
+    int updateStatusInWorkflow(
+            @Param("workflowId") UUID workflowId,
+            @Param("from") Collection<JobStatus> from,
+            @Param("to") JobStatus to,
+            @Param("now") Instant now);
 }

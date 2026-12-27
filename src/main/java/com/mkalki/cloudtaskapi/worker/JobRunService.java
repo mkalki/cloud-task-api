@@ -7,6 +7,8 @@ import com.mkalki.cloudtaskapi.job.JobAttemptRepository;
 import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobStateMachine;
 import com.mkalki.cloudtaskapi.job.JobStatus;
+import com.mkalki.cloudtaskapi.workflow.ReadyJob;
+import com.mkalki.cloudtaskapi.workflow.WorkflowProgress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Profile;
@@ -17,6 +19,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -33,6 +36,7 @@ public class JobRunService {
     private final JobRepository jobRepository;
     private final JobAttemptRepository attemptRepository;
     private final JobStateMachine stateMachine;
+    private final WorkflowProgress workflowProgress;
     private final Clock clock;
     private final TransactionTemplate transactionTemplate;
 
@@ -40,12 +44,14 @@ public class JobRunService {
             JobRepository jobRepository,
             JobAttemptRepository attemptRepository,
             JobStateMachine stateMachine,
+            WorkflowProgress workflowProgress,
             Clock clock,
             PlatformTransactionManager transactionManager
     ) {
         this.jobRepository = jobRepository;
         this.attemptRepository = attemptRepository;
         this.stateMachine = stateMachine;
+        this.workflowProgress = workflowProgress;
         this.clock = clock;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
@@ -101,15 +107,27 @@ public class JobRunService {
     public boolean succeed(ClaimedJob job) {
         Instant finishedAt = clock.instant();
 
-        Boolean accepted = transactionTemplate.execute(status -> {
+        Success success = transactionTemplate.execute(status -> {
+            // A workflow job: lock the workflow before touching any job row (see WorkflowProgress.lock).
+            Optional<UUID> workflowId = jobRepository.findWorkflowIdById(job.id());
+            workflowId.ifPresent(workflowProgress::lock);
+
             boolean ok = stateMachine.transitionIfOwned(
                     job.id(), job.attempt(), job.workerId(), JobStatus.SUCCEEDED, null, finishedAt);
             JobAttemptOutcome outcome = ok ? JobAttemptOutcome.SUCCEEDED : JobAttemptOutcome.FENCED;
             String error = ok ? null : "Result ignored (SUCCEEDED)";
             attemptRepository.save(attemptRow(job, finishedAt, outcome, error));
-            return ok;
+
+            // Only the run whose fenced update matched releases the children, so a duplicate completion
+            // cannot decrement their counters twice.
+            List<ReadyJob> ready = ok && workflowId.isPresent()
+                    ? workflowProgress.parentSucceeded(job.id(), finishedAt)
+                    : List.of();
+            return new Success(ok, ready);
         });
-        return Boolean.TRUE.equals(accepted);
+
+        workflowProgress.enqueue(success.ready());
+        return success.accepted();
     }
 
     /** The lease was lost while the handler ran. The job row is not touched; only the attempt is recorded. */
@@ -122,5 +140,9 @@ public class JobRunService {
         long durationMs = Math.max(0, Duration.between(job.startedAt(), finishedAt).toMillis());
         return new JobAttempt(
                 job.id(), job.attempt(), job.workerId(), job.startedAt(), finishedAt, outcome, error, durationMs);
+    }
+
+    /** @param ready workflow children released by this success, enqueued after the commit */
+    private record Success(boolean accepted, List<ReadyJob> ready) {
     }
 }

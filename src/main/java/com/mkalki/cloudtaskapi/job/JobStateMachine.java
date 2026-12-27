@@ -4,6 +4,7 @@ import com.mkalki.cloudtaskapi.job.exception.IllegalJobTransitionException;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.Map;
@@ -163,5 +164,66 @@ public class JobStateMachine {
             throw new IllegalJobTransitionException(DEAD, PENDING);
         }
         return jobRepository.reopenIfCurrent(id, DEAD, PENDING, now) == 1;
+    }
+
+    // ---------- workflows (F5). Callers hold the workflow lock (WorkflowProgress). ----------
+
+    /**
+     * A parent succeeded: each BLOCKED job among {@code childIds} waits for one parent fewer. The status does not
+     * change here; {@link #unblock} moves the children that reached 0.
+     *
+     * @return how many children were decremented
+     */
+    public int parentSucceeded(Collection<UUID> childIds, Instant now) {
+        if (childIds.isEmpty()) {
+            return 0;
+        }
+        return jobRepository.decrementPendingParents(childIds, BLOCKED, now);
+    }
+
+    /**
+     * BLOCKED to PENDING with {@code runAt = now}, only while the job waits for no parent. Returns false when the
+     * row is not BLOCKED (cancelled) or a parent is still missing. The caller enqueues the job after the commit.
+     */
+    public boolean unblock(UUID id, Instant now) {
+        if (!canTransition(BLOCKED, PENDING)) {
+            throw new IllegalJobTransitionException(BLOCKED, PENDING);
+        }
+        return jobRepository.unblockIfReady(id, BLOCKED, PENDING, now) == 1;
+    }
+
+    /** A parent died: the BLOCKED jobs among {@code ids} become UPSTREAM_FAILED (terminal). */
+    public int markUpstreamFailed(Collection<UUID> ids, Instant now) {
+        if (!canTransition(BLOCKED, UPSTREAM_FAILED)) {
+            throw new IllegalJobTransitionException(BLOCKED, UPSTREAM_FAILED);
+        }
+        if (ids.isEmpty()) {
+            return 0;
+        }
+        return jobRepository.updateStatusIfCurrentIn(ids, BLOCKED, UPSTREAM_FAILED, now);
+    }
+
+    /**
+     * Admin retry of a dead ancestor: UPSTREAM_FAILED back to BLOCKED, waiting for {@code pendingParents} parents.
+     * With 0 the caller follows up with {@link #unblock}. Returns false when the row is no longer UPSTREAM_FAILED.
+     */
+    public boolean reblock(UUID id, int pendingParents, Instant now) {
+        if (!canTransition(UPSTREAM_FAILED, BLOCKED)) {
+            throw new IllegalJobTransitionException(UPSTREAM_FAILED, BLOCKED);
+        }
+        if (pendingParents < 0) {
+            throw new IllegalArgumentException("pendingParents cannot be negative");
+        }
+        return jobRepository.reblockIfCurrent(id, UPSTREAM_FAILED, BLOCKED, pendingParents, now) == 1;
+    }
+
+    /** Workflow cancel: every job of the workflow that has not finished becomes CANCELLED. */
+    public int cancelWorkflow(UUID workflowId, Instant now) {
+        for (JobStatus from : JobStatus.activeStatuses()) {
+            if (!canTransition(from, CANCELLED)) {
+                throw new IllegalJobTransitionException(from, CANCELLED);
+            }
+        }
+        return jobRepository.updateStatusInWorkflow(workflowId, JobStatus.activeStatuses(), CANCELLED, now);
     }
 }

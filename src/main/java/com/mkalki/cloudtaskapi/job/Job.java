@@ -27,6 +27,8 @@ public class Job {
 
     private Long ownerId;
     private UUID workflowId;
+    /** The job's key inside its workflow ("fetch"). Null for a standalone job. */
+    private String workflowKey;
     private String type;
 
     @JdbcTypeCode(SqlTypes.JSON)
@@ -88,6 +90,27 @@ public class Job {
         return job;
     }
 
+    /**
+     * Creates a job inside a workflow. A job without parents is PENDING and can be scheduled at once.
+     * A job with parents is BLOCKED and waits until {@code pendingParents} parents have succeeded.
+     */
+    public static Job newInWorkflow(
+            UUID id,
+            Long ownerId,
+            UUID workflowId,
+            String workflowKey,
+            ValidatedJob request,
+            int pendingParents,
+            Instant now
+    ) {
+        Job job = newPending(id, ownerId, request, null, now);
+        job.workflowId = workflowId;
+        job.workflowKey = workflowKey;
+        job.pendingParents = pendingParents;
+        job.status = pendingParents == 0 ? JobStatus.PENDING : JobStatus.BLOCKED;
+        return job;
+    }
+
     public UUID getId() {
         return id;
     }
@@ -98,6 +121,10 @@ public class Job {
 
     public UUID getWorkflowId() {
         return workflowId;
+    }
+
+    public String getWorkflowKey() {
+        return workflowKey;
     }
 
     public String getType() {
