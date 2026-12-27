@@ -5,8 +5,10 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
@@ -23,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -39,6 +42,35 @@ class JobActiveLimitIntegrationTest extends JobApiTestSupport {
 
     @Autowired
     private JobRepository jobRepository;
+
+    /** A workflow of {@code jobs} independent demo jobs. */
+    private ResultActions submitWorkflow(String token, int jobs) throws Exception {
+        StringBuilder body = new StringBuilder("{\"name\": \"cap\", \"jobs\": [");
+        for (int i = 0; i < jobs; i++) {
+            body.append(i == 0 ? "" : ",").append("{\"key\": \"j").append(i).append("\", \"type\": \"demo.work\"}");
+        }
+        body.append("]}");
+        return mockMvc.perform(post("/api/v1/workflows")
+                .header("Authorization", "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body.toString()));
+    }
+
+    @Test
+    void aWorkflowCountsAllItsJobsAgainstTheActiveLimit() throws Exception {
+        String token = registerAndLogin("wf-cap");
+
+        submitWorkflow(token, 3)
+                .andExpect(status().isTooManyRequests())
+                .andExpect(content().string(
+                        "Active job limit of 2 reached: the workflow has 3 jobs and 0 are already active"));
+        assertThat(jobCountFor(token)).as("nothing stored").isZero();
+
+        submitWorkflow(token, 2).andExpect(status().isCreated());
+        submit(token, DEMO_JOB).andExpect(status().isTooManyRequests());
+        submitWorkflow(token, 1).andExpect(status().isTooManyRequests());
+        assertThat(jobCountFor(token)).isEqualTo(2);
+    }
 
     @Test
     void submittingBeyondTheActiveLimitReturns429() throws Exception {

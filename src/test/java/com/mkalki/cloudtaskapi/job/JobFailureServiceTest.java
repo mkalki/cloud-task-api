@@ -1,6 +1,7 @@
 package com.mkalki.cloudtaskapi.job;
 
 import com.mkalki.cloudtaskapi.queue.QueueService;
+import com.mkalki.cloudtaskapi.workflow.WorkflowProgress;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -43,9 +44,12 @@ class JobFailureServiceTest {
     private final JobAttemptRepository attempts = mock(JobAttemptRepository.class);
     private final JobStateMachine stateMachine = mock(JobStateMachine.class);
     private final QueueService queue = mock(QueueService.class);
+    // Standalone jobs only: the job repository mock answers Optional.empty() for the workflow id.
     private final JobFailureService service = new JobFailureService(
             attempts,
+            mock(JobRepository.class),
             stateMachine,
+            mock(WorkflowProgress.class),
             new RetryPolicy(Duration.ofSeconds(2), Duration.ofMinutes(5), HIGHEST),
             queue,
             Clock.fixed(NOW, ZoneOffset.UTC),
