@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloudTask dashboard</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 1.5rem; color: #1f2933; }
+  h1 { font-size: 1.3rem; margin: 0 0 1rem; }
+  h2 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
+  .bar { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+  input[type=password] { flex: 1; min-width: 20rem; padding: .4rem; }
+  button { padding: .4rem .9rem; cursor: pointer; }
+  #state { font-size: .85rem; padding: .15rem .6rem; border-radius: 1rem; background: #e4e7eb; }
+  #state.live { background: #c6f7d0; }
+  #state.down { background: #ffd6d6; }
+  #message { color: #b00020; min-height: 1.2rem; font-size: .9rem; margin: .5rem 0; }
+  table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+  th, td { border-bottom: 1px solid #e4e7eb; padding: .3rem .5rem; text-align: left; }
+  th { background: #f5f7fa; }
+  td.id { font-family: ui-monospace, monospace; }
+  .status { font-weight: 600; }
+  .PENDING, .BLOCKED { color: #7b8794; }
+  .QUEUED { color: #1c7ed6; }
+  .RUNNING { color: #e67700; }
+  .SUCCEEDED { color: #2b8a3e; }
+  .DEAD, .UPSTREAM_FAILED { color: #c92a2a; }
+  .CANCELLED { color: #868e96; }
+  tr.flash td { background: #fff3bf; }
+  td, tr { transition: background 1.5s; }
+  #admin { display: none; }
+  #dlq { font-family: ui-monospace, monospace; font-size: .8rem; max-height: 8rem; overflow: auto; }
+  small { color: #616e7c; }
+</style>
+</head>
+<body>
+<h1>CloudTask dashboard <span id="state">disconnected</span></h1>
+
+<div class="bar">
+  <input id="token" type="password" placeholder="Paste your access token (POST /api/v1/auth/login)" autocomplete="off">
+  <button id="connect">Connect</button>
+  <button id="disconnect">Disconnect</button>
+</div>
+<div id="message"></div>
+
+<h2>My jobs <small id="count"></small></h2>
+<table>
+  <thead>
+    <tr><th>Id</th><th>Type</th><th>Status</th><th>Attempt</th><th>Workflow</th><th>Last change</th></tr>
+  </thead>
+  <tbody id="jobs"></tbody>
+</table>
+<small>The newest 100 jobs. The list is read over REST when you connect or reconnect; after that, live events update it.
+Events can be lost (Redis Pub/Sub), so reconnecting is always safe.</small>
+
+<div id="admin">
+  <h2>Queues (admin) <button id="refresh">Refresh</button></h2>
+  <div id="queues"></div>
+  <h2>Workers (admin)</h2>
+  <table>
+    <thead><tr><th>Worker</th><th>Running</th><th>Concurrency</th><th>Last heartbeat</th></tr></thead>
+    <tbody id="workers"></tbody>
+  </table>
+  <h2>Dead jobs, live (admin)</h2>
+  <div id="dlq"></div>
+  <small>Queue depths and workers are read when you connect or press Refresh. Each read is written to the audit log.</small>
+</div>
+
+<script>
+"use strict";
+
+const USER_DESTINATION = "/user/queue/job-events";
+const ADMIN_DESTINATION = "/topic/admin/events";
+
+const els = {
+  token: document.getElementById("token"),
+  state: document.getElementById("state"),
+  message: document.getElementById("message"),
+  jobs: document.getElementById("jobs"),
+  count: document.getElementById("count"),
+  admin: document.getElementById("admin"),
+  queues: document.getElementById("queues"),
+  workers: document.getElementById("workers"),
+  dlq: document.getElementById("dlq"),
+};
+
+let socket = null;
+let accessToken = "";
+let wantConnected = false;   // false after "Disconnect": do not reconnect
+let isAdmin = false;
+let retryDelayMs = 1000;
+let retryTimer = null;
+let loading = false;         // true while the REST list is being fetched
+let buffered = [];           // events that arrive during the fetch, replayed after it
+const jobs = new Map();      // jobId -> row data
+
+// ---------- small helpers (everything from the server is shown with textContent, never as HTML) ----------
+
+function setState(text, cls) {
+  els.state.textContent = text;
+  els.state.className = cls || "";
+}
+
+function showMessage(text) {
+  els.message.textContent = text || "";
+}
+
+function cell(row, text, cls) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (cls) td.className = cls;
+  row.appendChild(td);
+  return td;
+}
+
+function authHeaders() {
+  return { "Authorization": "Bearer " + accessToken };
+}
+
+function timeOf(value) {
+  return value ? new Date(value).toLocaleTimeString() : "-";
+}
+
+// ---------- the job table ----------
+
+function render() {
+  const rows = Array.from(jobs.values()).sort((a, b) => (b.createdAt || b.seenAt).localeCompare(a.createdAt || a.seenAt));
+  els.jobs.replaceChildren();
+  for (const job of rows) {
+    const tr = document.createElement("tr");
+    tr.id = "job-" + job.id;
+    cell(tr, job.id.substring(0, 8), "id").title = job.id;
+    cell(tr, job.type);
+    cell(tr, job.status, "status " + job.status);
+    cell(tr, String(job.attempt));
+    cell(tr, job.workflowId ? job.workflowId.substring(0, 8) : "-");
+    cell(tr, timeOf(job.changedAt));
+    els.jobs.appendChild(tr);
+  }
+  els.count.textContent = "(" + rows.length + ")";
+}
+
+function flash(id) {
+  const tr = document.getElementById("job-" + id);
+  if (!tr) return;
+  tr.classList.add("flash");
+  setTimeout(() => tr.classList.remove("flash"), 1500);
+}
+
+function applyEvent(event) {
+  const known = jobs.get(event.jobId);
+  const job = known || { id: event.jobId, createdAt: null, seenAt: event.ts };
+  job.type = event.type;
+  job.status = event.status;
+  job.attempt = event.attempt;
+  job.workflowId = event.workflowId || null;
+  job.changedAt = event.ts;
+  jobs.set(job.id, job);
+  render();
+  flash(job.id);
+}
+
+// ---------- REST: the source of truth, read on every (re)connect ----------
+
+async function fetchJobs() {
+  const response = await fetch("/api/v1/jobs?size=100&sort=createdAt,desc", { headers: authHeaders() });
+  if (response.status === 401) throw new Error("The token is invalid or expired.");
+  if (!response.ok) throw new Error("Could not load jobs (HTTP " + response.status + ").");
+  const page = await response.json();
+  jobs.clear();
+  for (const item of page.content) {
+    jobs.set(item.id, {
+      id: item.id, type: item.type, status: item.status, attempt: item.attempt,
+      workflowId: item.workflowId, createdAt: item.createdAt, changedAt: item.updatedAt, seenAt: item.createdAt,
+    });
+  }
+}
+
+async function loadJobs() {
+  loading = true;
+  buffered = [];
+  try {
+    await fetchJobs();
+  } finally {
+    loading = false;
+  }
+  // Events that arrived while the page was being fetched may be newer than the page: apply them on top.
+  const pending = buffered;
+  buffered = [];
+  for (const event of pending) applyEvent(event);
+  render();
+}
+
+async function loadAdmin() {
+  const queues = await fetch("/api/v1/admin/queues", { headers: authHeaders() });
+  if (queues.status !== 200) {
+    isAdmin = false;
+    els.admin.style.display = "none";
+    return;
+  }
+  isAdmin = true;
+  els.admin.style.display = "block";
+  const depth = await queues.json();
+  els.queues.textContent = "scheduled " + depth.scheduled + " | ready " + depth.ready + " | processing " + depth.processing;
+
+  const response = await fetch("/api/v1/admin/workers", { headers: authHeaders() });
+  els.workers.replaceChildren();
+  if (response.status === 200) {
+    for (const worker of await response.json()) {
+      const tr = document.createElement("tr");
+      cell(tr, worker.id);
+      cell(tr, String(worker.runningJobs));
+      cell(tr, String(worker.concurrency));
+      cell(tr, timeOf(worker.lastHeartbeatAt));
+      els.workers.appendChild(tr);
+    }
+  }
+}
+
+// ---------- STOMP over WebSocket (just enough of the protocol: CONNECT, SUBSCRIBE, MESSAGE, ERROR) ----------
+
+function frame(command, headers, body) {
+  let text = command + "\n";
+  for (const [key, value] of Object.entries(headers)) text += key + ":" + value + "\n";
+  return text + "\n" + (body || "") + "\0";
+}
+
+function parseFrame(text) {
+  text = text.replace(/^\n+/, "");
+  const end = text.indexOf("\n\n");
+  if (end < 0) return null;
+  const lines = text.substring(0, end).split("\n");
+  const headers = {};
+  for (const line of lines.slice(1)) {
+    const colon = line.indexOf(":");
+    // STOMP: when a header repeats, the first one counts.
+    if (colon > 0 && !(line.substring(0, colon) in headers)) {
+      headers[line.substring(0, colon)] = line.substring(colon + 1);
+    }
+  }
+  return { command: lines[0], headers, body: text.substring(end + 2).replace(/\0.*$/s, "") };
+}
+
+function openSocket() {
+  const scheme = location.protocol === "https:" ? "wss://" : "ws://";
+  socket = new WebSocket(scheme + location.host + "/ws");
+  const mine = socket;
+
+  mine.onopen = () => {
+    mine.send(frame("CONNECT", {
+      "accept-version": "1.2",
+      "heart-beat": "0,0",
+      "Authorization": "Bearer " + accessToken,
+    }));
+  };
+
+  mine.onmessage = async (message) => {
+    if (typeof message.data !== "string") return;
+    const parsed = parseFrame(message.data);
+    if (!parsed) return;
+
+    if (parsed.command === "CONNECTED") {
+      retryDelayMs = 1000;
+      setState("live", "live");
+      showMessage("");
+      // Subscribe first, then read the list: an event between the two is buffered, not lost.
+      mine.send(frame("SUBSCRIBE", { id: "sub-user", destination: USER_DESTINATION }));
+      if (isAdmin) mine.send(frame("SUBSCRIBE", { id: "sub-admin", destination: ADMIN_DESTINATION }));
+      try {
+        await loadJobs();
+        if (isAdmin) await loadAdmin();
+      } catch (error) {
+        showMessage(error.message);
+      }
+    } else if (parsed.command === "MESSAGE") {
+      const event = JSON.parse(parsed.body);
+      if (parsed.headers.subscription === "sub-admin") {
+        const line = document.createElement("div");
+        line.textContent = timeOf(event.ts) + "  DEAD  " + event.type + "  " + event.jobId;
+        els.dlq.prepend(line);
+      } else if (loading) {
+        buffered.push(event);
+      } else {
+        applyEvent(event);
+      }
+    } else if (parsed.command === "ERROR") {
+      // Trying again with the same token would be refused again.
+      wantConnected = false;
+      showMessage("The server refused the connection: " + (parsed.headers.message || "error"));
+    }
+  };
+
+  mine.onclose = () => {
+    if (socket !== mine) return;
+    socket = null;
+    if (!wantConnected) {
+      setState("disconnected", "");
+      return;
+    }
+    setState("reconnecting...", "down");
+    retryTimer = setTimeout(start, retryDelayMs);
+    retryDelayMs = Math.min(retryDelayMs * 2, 10000);
+  };
+}
+
+// ---------- start / stop ----------
+
+// Forget the socket before closing it, so its onclose handler does not schedule a reconnect.
+function closeSocket() {
+  const old = socket;
+  socket = null;
+  if (old) old.close();
+}
+
+async function start() {
+  retryTimer = null;
+  try {
+    // The admin check comes first: a non-admin that subscribes to the admin topic is thrown out by the server.
+    const probe = await fetch("/api/v1/admin/queues", { headers: authHeaders() });
+    if (probe.status === 401) {
+      wantConnected = false;
+      setState("disconnected", "down");
+      showMessage("The token is invalid or expired.");
+      return;
+    }
+    isAdmin = probe.status === 200;
+    openSocket();
+  } catch (error) {
+    // The server is unreachable: try again later.
+    setState("reconnecting...", "down");
+    retryTimer = setTimeout(start, retryDelayMs);
+    retryDelayMs = Math.min(retryDelayMs * 2, 10000);
+  }
+}
+
+document.getElementById("connect").addEventListener("click", () => {
+  closeSocket();
+  clearTimeout(retryTimer);
+  accessToken = els.token.value.trim();
+  if (!accessToken) {
+    showMessage("Paste a token first.");
+    return;
+  }
+  showMessage("");
+  wantConnected = true;
+  retryDelayMs = 1000;
+  start();
+});
+
+document.getElementById("disconnect").addEventListener("click", () => {
+  wantConnected = false;
+  clearTimeout(retryTimer);
+  closeSocket();
+  setState("disconnected", "");
+});
+
+document.getElementById("refresh").addEventListener("click", () => {
+  loadAdmin().catch((error) => showMessage(error.message));
+});
+</script>
+</body>
+</html>
