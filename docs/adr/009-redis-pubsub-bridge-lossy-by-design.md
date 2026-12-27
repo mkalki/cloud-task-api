@@ -49,5 +49,6 @@ list over REST every time it (re)connects, so a lost event costs a stale row unt
   JVMs, arrive out of order. The dashboard just shows the latest event for a row; the next REST read is authoritative.
 - **Scale limit.** Every API instance receives every event and drops those whose owner is not connected to it. That is
   fine for a handful of instances; beyond that, a broker relay or per-user channels would be needed.
-- **Token expiry.** The JWT is checked on CONNECT only. An open socket keeps receiving its owner's events after the
-  token expires, until it closes.
+- **Token expiry.** The JWT is checked on CONNECT only. ~~An open socket keeps receiving its owner's events after the
+  token expires, until it closes.~~ Changed by ADR 010: the socket is closed with code 4001 when the token expires.
+- **Sending.** ADR 010 moved the Redis send off the caller's thread, so a slow Redis cannot hold up a transition.

@@ -111,7 +111,24 @@ flowchart LR
 - **Event:** `{jobId, workflowId?, ownerId, type, status, attempt, ts}`. No payload, no error text.
 - **After commit only:** a change that rolls back is never announced. A Redis failure is logged and dropped; it never fails a job.
 - **Auth:** STOMP endpoint `/ws`. The JWT goes in the CONNECT frame's `Authorization: Bearer ...` header and is checked with the same `JwtService` as REST. SUBSCRIBE is allowed to `/user/queue/job-events` (your own events) and, for `ROLE_ADMIN`, `/topic/admin/events`. Everything else, and every SEND, is refused.
-- **Lossy by design:** Pub/Sub keeps nothing. The dashboard re-reads `GET /api/v1/jobs` every time it connects or reconnects and buffers live events during that read (ADR 009). Admins also see queue depths and live workers, read over REST on connect and on Refresh.
+- **Lossy by design:** Pub/Sub keeps nothing. The dashboard re-reads `GET /api/v1/jobs` every time it connects or reconnects, and every 30 s, and buffers live events during that read (ADR 009). Admins also see queue depths and live workers, read over REST on connect and on Refresh.
+- **Never in a job's way:** events are sent by one background thread with a bounded queue. A full queue drops the event; after a Redis failure, events are dropped for 5 s instead of each waiting for a timeout.
+- **Open handshake, tight limits (ADR 010):** a socket that has not sent a valid CONNECT within 10 s is closed, at most 100 unauthenticated sockets per instance, one CONNECT per socket, 8 KB per client frame, same-origin handshakes only by default. A socket is closed with code `4001` when its token expires; the dashboard then asks for a new token. Only CONNECT, SUBSCRIBE, UNSUBSCRIBE and DISCONNECT are accepted from clients.
+- **Several API instances:** each instance forwards an event only to its own sessions of that owner, so every open tab gets it once.
+- **Token handling in the page:** the token stays in page memory (not in a URL or browser storage), server data is rendered with `textContent` only, and reconnects use jittered exponential backoff (up to 30 s).
+
+| Setting (`cloudtask.realtime.*`) | Default | Meaning |
+|---|---|---|
+| `allowed-origins` | empty | Extra origins allowed to open `/ws`; empty = the page's own origin only |
+| `connect-timeout` | `10s` | Close a socket that has not authenticated by then |
+| `max-pending-sessions` | `100` | Most unauthenticated sockets per API instance |
+| `session-check-interval` | `5s` | How often deadlines and token expiry are checked |
+| `heartbeat` | `10s` | STOMP heart-beat the broker offers both ways |
+| `max-message-bytes` | `8192` | Largest frame a client may send |
+| `send-buffer-bytes` | `262144` | Buffered bytes per slow client before its socket is closed |
+| `send-time-limit` | `10s` | Longest single send to one client |
+
+The `@Scheduled` timers (promote, reap, reconcile) run on their own 3-thread pool (`jobTimerScheduler`), apart from the WebSocket broker's scheduler, so neither can hold up the other.
 
 Design decisions are recorded in [`docs/adr/`](docs/adr/).
 
