@@ -1,6 +1,6 @@
 # CloudTask
 
-A Spring Boot REST API for per-user task management and a Redis-backed background job system with retries, a dead-letter queue and crash recovery. It focuses on secure access (JWT, roles, rate limiting, audit log), reliable at-least-once job execution, and Docker Compose deployment to EC2 through GitHub Actions, with Prometheus and Grafana for monitoring.
+A Spring Boot REST API for per-user task management and a Redis-backed background job system with retries, a dead-letter queue, crash recovery and dependency workflows (DAGs). It focuses on secure access (JWT, roles, rate limiting, audit log), reliable at-least-once job execution, and Docker Compose deployment to EC2 through GitHub Actions, with Prometheus and Grafana for monitoring.
 
 ---
 
@@ -10,7 +10,7 @@ One image runs in three roles, chosen with Spring profiles. Compose starts `app`
 
 | Role | What it does |
 |---|---|
-| `api` | REST API: auth, tasks, jobs, admin endpoints |
+| `api` | REST API: auth, tasks, jobs, workflows, admin endpoints |
 | `scheduler` | Moves due jobs to the Redis ready queue, rebuilds Redis from PostgreSQL, reaps jobs of lost workers |
 | `worker` | Claims jobs from Redis, runs their handler, writes the result. Scales with `--scale worker=N` |
 
@@ -48,6 +48,11 @@ flowchart LR
 ```mermaid
 stateDiagram-v2
     [*] --> PENDING: submit
+    [*] --> BLOCKED: workflow job with parents
+    BLOCKED --> PENDING: last parent succeeded
+    BLOCKED --> UPSTREAM_FAILED: an ancestor is DEAD
+    UPSTREAM_FAILED --> BLOCKED: admin retry of the ancestor
+    BLOCKED --> CANCELLED: workflow cancel
     PENDING --> QUEUED: promoter (run time reached)
     QUEUED --> RUNNING: worker claims
     RUNNING --> SUCCEEDED
@@ -67,7 +72,27 @@ stateDiagram-v2
 - **Delivery is at-least-once.** A job can run twice after a crash, so handlers must be idempotent.
 - **Graceful shutdown.** On SIGTERM a worker stops claiming and waits up to `shutdown-grace` (30 s) for running jobs. Anything still running stays `RUNNING` until its lease expires.
 - **Heartbeat.** Workers write a `worker:{id}:hb` key every 5 s (15 s TTL). It is for the admin worker list only and never triggers recovery (ADR 005).
-- **Redis outage.** Submitting a job still succeeds and the reconciler enqueues it later. `/actuator/health` reports `db` and `redis` separately and returns `503` while Redis is down, but `/api/v1/tasks` keeps working.
+- **Redis outage.** Submitting a job or workflow still succeeds and the reconciler enqueues it later. `/actuator/health` reports `db` and `redis` separately and returns `503` while Redis is down, but `/api/v1/tasks` keeps working.
+
+### Workflows (DAGs)
+
+A workflow is a set of jobs plus dependencies `{from, to}`: `to` runs only after `from` has succeeded. Jobs whose parents are done run in parallel on any worker.
+
+```mermaid
+flowchart LR
+    A[a] --> B[b]
+    A --> C[c]
+    B --> D[d]
+    C --> D
+```
+
+- **Validation.** Kahn's algorithm rejects a cycle with `422` and names the keys on it (`Workflow has a cycle: x -> y -> x`). Unknown keys, self-dependencies, duplicate keys or edges, more than 100 jobs or 500 dependencies, and any job the single-job rules reject give `400`. Nothing is stored unless everything is valid.
+- **Submit.** The workflow, its jobs and its edges are written in one transaction. Jobs without parents are `PENDING`; the others are `BLOCKED` with `pending_parents` = their number of parents.
+- **Release.** In the same transaction as a job's fenced `SUCCEEDED` update, each child's counter goes down by one and children at 0 become `PENDING`. They are enqueued after the commit; if that is lost, the reconciler adds them. Only the run whose fenced update matched does this, so a duplicate completion cannot decrement twice (ADR 008).
+- **Failure.** When a job becomes `DEAD`, all its `BLOCKED` descendants become `UPSTREAM_FAILED` in the same transaction. Other branches keep running. An admin retry of the dead job re-opens its descendants with a recomputed counter, unless they also wait for another dead or cancelled parent.
+- **Locking.** A success, a death, a cancel, an admin retry and the reconciler's release each take a row lock on the workflow before any job row, so they run one at a time per workflow and cannot deadlock.
+- **Cancel.** `POST /workflows/{id}/cancel` cancels every unfinished job. Running ones stop at their next lease renewal. A single job of a workflow cannot be cancelled or deleted on its own (`409`).
+- **Status** is derived from the jobs: `RUNNING` while any job can still run, then `SUCCEEDED`, `CANCELLED` or `FAILED`.
 
 Design decisions are recorded in [`docs/adr/`](docs/adr/).
 
@@ -76,7 +101,7 @@ Design decisions are recorded in [`docs/adr/`](docs/adr/).
 ## Tech Stack
 
 - **Core Backend:** Java 21, Spring Boot 3.5, Spring Web, Spring Data JPA / Hibernate, Jakarta Validation, springdoc OpenAPI
-- **Database & Migrations:** PostgreSQL 18, Flyway (migrations `V2` to `V13` and a `B1` baseline), Redis 7 (job queues, Lua scripts, worker heartbeats)
+- **Database & Migrations:** PostgreSQL 18, Flyway (migrations `V2` to `V14` and a `B1` baseline), Redis 7 (job queues, Lua scripts, worker heartbeats)
 - **Security & Resilience:** Spring Security, JWT (jjwt) access tokens, hashed rotating refresh tokens, BCrypt, role-based access (`USER`, `ADMIN`), Bucket4j rate limiting, request-size limits, SSRF-safe webhook client (Apache HttpClient 5)
 - **Containerization & Cloud:** Docker (multi-stage build), Docker Compose, AWS EC2
 - **CI/CD:** GitHub Actions (CI build and test, CD deploy over SSH)
@@ -90,9 +115,10 @@ Design decisions are recorded in [`docs/adr/`](docs/adr/).
 - **Authentication & RBAC:** Stateless JWT access tokens, rotating refresh tokens with logout revocation, `USER` and `ADMIN` roles. Users can access only their own tasks and jobs. Another user's job returns `404`.
 - **Task management:** Create, read, update and soft-delete tasks, with pagination, sorting, filters (status, priority, title, due date range) and keyword search.
 - **Background jobs:** Submit jobs with priority, delay or `runAt`, retry limit, timeout and an optional `Idempotency-Key`. Each user is limited to 1000 active jobs.
+- **Workflows:** Submit up to 100 jobs with dependencies. They run in dependency order with parallel branches; a dead job fails its descendants, and an admin retry re-opens them.
 - **Reliable execution:** Priority and delayed queues, leases with fencing, retries with full-jitter backoff, a dead-letter queue with admin retry and delete, and automatic recovery of jobs from crashed workers.
 - **Safe handlers:** Job types are an allowlist. `http.webhook` blocks private, loopback and link-local addresses (including cloud metadata), re-checks every redirect, and resolves DNS only to validated addresses. Payloads are validated at submit and again at run time.
-- **Traffic control & auditing:** Token-bucket rate limiting per user (default 100 requests per minute, returns `429` with `Retry-After`; auth and actuator paths are excluded), a 72 KB request limit on `POST /api/v1/jobs`, and audit log rows with user, IP address and User-Agent for registration, login, logout, token refresh, task changes, job submit and cancel, and admin actions.
+- **Traffic control & auditing:** Token-bucket rate limiting per user (default 100 requests per minute, returns `429` with `Retry-After`; auth and actuator paths are excluded), request limits of 72 KB on `POST /api/v1/jobs` and 1 MB on `POST /api/v1/workflows`, and audit log rows with user, IP address and User-Agent for registration, login, logout, token refresh, task changes, job and workflow submit and cancel, and admin actions.
 - **Versioned schema migrations:** Flyway applies migrations at startup. Hibernate only validates the schema (`ddl-auto=validate`). The `app` service owns migrations; `worker` has Flyway disabled.
 - **Observability:** Actuator health (database and Redis) and a Prometheus endpoint with JVM and HTTP metrics, plus a Grafana dashboard definition.
 
@@ -148,7 +174,7 @@ Main application settings (`application.properties`):
 | `cloudtask.webhook.connect-timeout-ms`, `.read-timeout-ms`, `.total-timeout-ms` | `5000`, `10000`, `30000` | Webhook timeouts |
 | `cloudtask.webhook.max-response-bytes`, `.max-redirects` | `1048576`, `3` | Webhook response and redirect limits |
 | `cloudtask.webhook.allow-loopback` | `false` | Tests only. Never enable in production |
-| `cloudtask.request-size.rules[n].method` / `.path` / `.max-size` | `POST` `/api/v1/jobs` `72KB` | Request body limit per path. Setting any rule replaces the default list |
+| `cloudtask.request-size.rules[n].method` / `.path` / `.max-size` | `POST` `/api/v1/jobs` `72KB`, `POST` `/api/v1/workflows` `1MB` | Request body limit per path. Setting any rule replaces the default list |
 
 ### Local Deployment (Docker Compose)
 
@@ -212,11 +238,14 @@ Swagger UI: http://localhost:8080/swagger-ui/index.html. All paths are under `/a
 | POST | `/jobs` | Submit a job (`201`). A repeated `Idempotency-Key` returns the original job with `200` | Bearer |
 | GET | `/jobs` | Your jobs without payloads. Params: `page`, `size` (1 to 100), `sort`, `status`, `type` | Bearer |
 | GET | `/jobs/{id}` | One job with its attempts | Bearer |
-| POST | `/jobs/{id}/cancel` | Cancel an unfinished job. `409` if already finished | Bearer |
+| POST | `/jobs/{id}/cancel` | Cancel an unfinished job. `409` if already finished or part of a workflow | Bearer |
+| POST | `/workflows` | Submit a workflow (`201`). `422` on a cycle | Bearer |
+| GET | `/workflows/{id}` | Derived status, every job with its status and `pendingParents`, and the dependencies | Bearer |
+| POST | `/workflows/{id}/cancel` | Cancel every unfinished job. `409` if the workflow already succeeded or failed | Bearer |
 | GET | `/admin/workers` | Live workers from heartbeats | ADMIN |
 | GET | `/admin/jobs` | Jobs of all users by `status` (default `DEAD`), paged, no payloads | ADMIN |
 | POST | `/admin/jobs/{id}/retry` | `DEAD` to `PENDING`, attempt counter reset. `409` if not `DEAD` | ADMIN |
-| DELETE | `/admin/jobs/{id}` | Delete a `DEAD` job and its attempts (`204`) | ADMIN |
+| DELETE | `/admin/jobs/{id}` | Delete a `DEAD` job and its attempts (`204`). `409` for a workflow job | ADMIN |
 | GET | `/admin/queues` | Sizes of `jobs:scheduled`, `jobs:ready`, `jobs:processing` | ADMIN |
 | GET | `/actuator/health` | Health of app, database and Redis (management port 8081) | No |
 | GET | `/actuator/prometheus` | Prometheus metrics (management port 8081) | No |
@@ -251,7 +280,27 @@ Submit a job (only `type` is required; use `runAt` or `delaySeconds`, not both):
 | `413` | Payload over 64 KB or body over 72 KB |
 | `429` | Rate limit reached or active-job limit reached |
 
-Job statuses: `PENDING`, `QUEUED`, `RUNNING`, `SUCCEEDED`, `DEAD`, `CANCELLED`. Attempt outcomes: `SUCCEEDED`, `FAILED`, `TIMEOUT`, `WORKER_LOST`, `FENCED`. `BLOCKED` and `UPSTREAM_FAILED` exist in the status model, but no API creates jobs in them.
+Job statuses: `BLOCKED` and `UPSTREAM_FAILED` (workflow jobs only), `PENDING`, `QUEUED`, `RUNNING`, `SUCCEEDED`, `DEAD`, `CANCELLED`. Attempt outcomes: `SUCCEEDED`, `FAILED`, `TIMEOUT`, `WORKER_LOST`, `FENCED`.
+
+Submit a workflow. Each job takes the job fields above except `runAt` and `delaySeconds`, plus a `key` (letters, digits, `.`, `_`, `-`, at most 64):
+
+```json
+{
+  "name": "diamond",
+  "jobs": [
+    { "key": "a", "type": "demo.work", "payload": { "durationMs": 500 } },
+    { "key": "b", "type": "demo.work" },
+    { "key": "c", "type": "demo.work" },
+    { "key": "d", "type": "demo.work", "priority": 9 }
+  ],
+  "dependencies": [
+    { "from": "a", "to": "b" }, { "from": "a", "to": "c" },
+    { "from": "b", "to": "d" }, { "from": "c", "to": "d" }
+  ]
+}
+```
+
+A workflow counts all its jobs against the active-job limit at submit. [`docs/demo/workflow-diamond.sh`](docs/demo/workflow-diamond.sh) runs a diamond of the four real handlers on the Compose stack and polls it until it finishes.
 
 Job handlers (`type`):
 
@@ -307,19 +356,21 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 - the job API, idempotency and cancel races, active-job limit, and request-size limit;
 - the scheduler, Redis Lua scripts, atomic claims, leases and fencing;
 - retries, reaper recovery, graceful shutdown and the admin API;
+- workflows: a diamond on two workers, failure propagation, admin retry, duplicate completions, a lost enqueue, cancel and ownership. The DAG validator also runs against 200 random DAGs and 200 random graphs with a cycle;
 - the webhook handler and its SSRF protections.
 
 ---
 
 ## Architectural Trade-offs
 
-- **Monolith with role profiles vs. microservices:** One codebase and one Docker image run as `api`, `scheduler` or `worker`. Workers scale on their own (`--scale worker=N`) without network APIs or contracts between services. New code lives in feature packages (`job`, `queue`, `scheduler`, `worker`). The cost: all roles share one database and are deployed together, and a worker still starts the web server and security chain.
+- **Monolith with role profiles vs. microservices:** One codebase and one Docker image run as `api`, `scheduler` or `worker`. Workers scale on their own (`--scale worker=N`) without network APIs or contracts between services. New code lives in feature packages (`job`, `queue`, `scheduler`, `worker`, `workflow`). The cost: all roles share one database and are deployed together, and a worker still starts the web server and security chain.
 - **PostgreSQL as source of truth, Redis as a rebuildable queue:** Every job state lives in PostgreSQL. Redis only holds sorted-set queues, which the reconciler rebuilds from the database (ADR 002). A Redis wipe loses no jobs. The cost: every change writes to both stores, and a job missing from Redis waits up to one reconcile interval (60 s) before it is enqueued again.
 - **Leases and fencing vs. Redis locks:** Correctness comes from conditional SQL updates (`WHERE status = 'RUNNING' AND attempt = ? AND locked_by = ?`), not from a lock or TTL (ADR 003). A worker that lost its lease cannot overwrite a newer result. The cost: delivery is at-least-once, so handlers must be idempotent, and a crashed worker's job waits for its lease (30 s) to expire before it is recovered.
 - **Dead-letter queue as a status vs. a separate queue:** A dead job is a `DEAD` row with its full attempt history, queryable and retryable through the admin API (ADR 006). There is no second structure to keep consistent. The cost: dead jobs stay in the main `jobs` table until an admin deletes them or a cleanup job removes their attempts.
 - **Stateless JWT with rotating refresh tokens vs. server-side sessions:** Any instance can verify an access token without shared session storage. Refresh tokens are stored as SHA-256 hashes and rotated on every use, so logout and reuse are enforced in the database. The cost: an access token cannot be revoked; it stays valid until it expires (1 hour by default).
 - **In-memory Bucket4j vs. a distributed store:** Per-user token buckets live in a `ConcurrentHashMap` in the API process. This adds no network call per request. The cost: limits are per JVM, so they are not shared across API replicas and reset on every restart.
 - **Synchronous audit logging vs. events:** Task changes, job submit and cancel, registration, token refresh and logout write their audit row in the same database transaction as the change. A change cannot commit without its audit row. The cost: one extra insert on each of these requests.
+- **Dependency counter vs. polling parents:** Each workflow job stores how many parents it still waits for, and the parent's success decrements it in the same transaction (ADR 008). A child is released the moment its last parent commits, with no scan. The cost: one row lock per workflow serializes successes inside the same workflow, and the counter must stay right, so the reconciler releases any `BLOCKED` job whose counter is 0.
 - **Polling workers vs. push:** Workers poll `jobs:ready` every 200 ms after finding work, backing off to 1 s when idle. This keeps the worker simple and needs no Redis pub/sub. The cost: up to about 1 s of extra latency before an idle worker picks up a job.
 
 ---
@@ -331,6 +382,7 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 - **Rate limiting:** Bucket state is per process, resets on restart, and is never evicted (one bucket per user who has made a request). `/api/v1/auth/**` is excluded, so login attempts are not rate limited.
 - **At-least-once delivery:** A job can run twice after a worker crash or lost lease. `http.webhook` receivers should deduplicate on `X-Request-Id`.
 - **Priority starvation:** Low-priority jobs can wait indefinitely while higher-priority jobs keep arriving.
+- **Workflows:** There is no list endpoint (`GET /workflows/{id}` only), no per-job delay inside a workflow, and no way to cancel or delete one job of a workflow on its own. A workflow job's payload is shown by `GET /jobs/{id}`, not by the workflow.
 - **Observability gaps:** There are no custom job or queue metrics. The worker is not scraped by Prometheus, and Grafana is not provisioned automatically.
 - **No real email:** `tasks.daily-digest` uses `LoggingEmailSender`, which only logs that a message would be sent. Users have no email address field.
 
@@ -340,7 +392,6 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 
 Planned work, **not implemented**:
 
-- [ ] **Workflows (F5):** Jobs that depend on other jobs (DAGs). The `BLOCKED` and `UPSTREAM_FAILED` statuses exist in the state model, but no API uses them yet.
 - [ ] **Real-time dashboard (F6):** Per-user WebSocket updates of job status.
 - [ ] **Job observability (F7):** Low-cardinality job and queue metrics (by `type`, `status`, `queue`, `outcome`), worker scraping, and Grafana panels for them.
 - [ ] **Scale, chaos and load tests (F8):** Measured throughput and recovery under worker and Redis failures.
