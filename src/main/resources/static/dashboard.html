@@ -50,8 +50,9 @@
   </thead>
   <tbody id="jobs"></tbody>
 </table>
-<small>The newest 100 jobs. The list is read over REST when you connect or reconnect; after that, live events update it.
-Events can be lost (Redis Pub/Sub), so reconnecting is always safe.</small>
+<small>The newest 100 jobs. The list is read over REST when you connect or reconnect and again every 30 seconds;
+in between, live events update it. Events can be lost (Redis Pub/Sub), so the REST read is what makes the list right.
+The token is kept in this page's memory only: reloading the page forgets it.</small>
 
 <div id="admin">
   <h2>Queues (admin) <button id="refresh">Refresh</button></h2>
@@ -84,12 +85,23 @@ const els = {
   dlq: document.getElementById("dlq"),
 };
 
+// The token lives in the accessToken variable only: never in a URL, browser storage or a cookie.
+// Reloading the page forgets it.
+const HEARTBEAT_MS = 10000;      // offered to the server in both directions
+const SILENCE_LIMIT_MS = 30000;  // no frame (not even a heart-beat) for this long: treat the socket as dead
+const RESYNC_MS = 30000;         // re-read the list over REST this often, in case events were lost
+const MAX_RETRY_MS = 30000;
+const TOKEN_EXPIRED_CLOSE_CODE = 4001;  // the server closes with this code when the JWT expires
+const KNOWN_STATUSES = new Set(["PENDING", "BLOCKED", "QUEUED", "RUNNING", "SUCCEEDED", "DEAD",
+                                "UPSTREAM_FAILED", "CANCELLED"]);
+
 let socket = null;
 let accessToken = "";
 let wantConnected = false;   // false after "Disconnect": do not reconnect
 let isAdmin = false;
 let retryDelayMs = 1000;
 let retryTimer = null;
+let socketTimers = [];       // heart-beat, watchdog and resync timers of the current socket
 let loading = false;         // true while the REST list is being fetched
 let buffered = [];           // events that arrive during the fetch, replayed after it
 const jobs = new Map();      // jobId -> row data
@@ -131,7 +143,8 @@ function render() {
     tr.id = "job-" + job.id;
     cell(tr, job.id.substring(0, 8), "id").title = job.id;
     cell(tr, job.type);
-    cell(tr, job.status, "status " + job.status);
+    // The status only picks a CSS class from a fixed list; the text itself goes in with textContent.
+    cell(tr, job.status, KNOWN_STATUSES.has(job.status) ? "status " + job.status : "status");
     cell(tr, String(job.attempt));
     cell(tr, job.workflowId ? job.workflowId.substring(0, 8) : "-");
     cell(tr, timeOf(job.changedAt));
@@ -246,23 +259,27 @@ function openSocket() {
   socket = new WebSocket(scheme + location.host + "/ws");
   const mine = socket;
 
+  let lastFrameAt = Date.now();
+
   mine.onopen = () => {
     mine.send(frame("CONNECT", {
       "accept-version": "1.2",
-      "heart-beat": "0,0",
+      "heart-beat": HEARTBEAT_MS + "," + HEARTBEAT_MS,
       "Authorization": "Bearer " + accessToken,
     }));
   };
 
   mine.onmessage = async (message) => {
+    lastFrameAt = Date.now();
     if (typeof message.data !== "string") return;
     const parsed = parseFrame(message.data);
-    if (!parsed) return;
+    if (!parsed) return;   // a heart-beat ("\n") or something unreadable
 
     if (parsed.command === "CONNECTED") {
       retryDelayMs = 1000;
       setState("live", "live");
       showMessage("");
+      startSocketTimers(mine, () => lastFrameAt);
       // Subscribe first, then read the list: an event between the two is buffered, not lost.
       mine.send(frame("SUBSCRIBE", { id: "sub-user", destination: USER_DESTINATION }));
       if (isAdmin) mine.send(frame("SUBSCRIBE", { id: "sub-admin", destination: ADMIN_DESTINATION }));
@@ -273,7 +290,13 @@ function openSocket() {
         showMessage(error.message);
       }
     } else if (parsed.command === "MESSAGE") {
-      const event = JSON.parse(parsed.body);
+      let event;
+      try {
+        event = JSON.parse(parsed.body);
+      } catch (error) {
+        return;
+      }
+      if (!event || typeof event.jobId !== "string") return;
       if (parsed.headers.subscription === "sub-admin") {
         const line = document.createElement("div");
         line.textContent = timeOf(event.ts) + "  DEAD  " + event.type + "  " + event.jobId;
@@ -290,17 +313,61 @@ function openSocket() {
     }
   };
 
-  mine.onclose = () => {
+  mine.onclose = (closeEvent) => {
     if (socket !== mine) return;
     socket = null;
+    stopSocketTimers();
+    if (closeEvent.code === TOKEN_EXPIRED_CLOSE_CODE) {
+      // Reconnecting with the same token would be refused: ask for a new one.
+      wantConnected = false;
+      accessToken = "";
+      setState("disconnected", "down");
+      showMessage("Your token expired. Log in again and paste the new access token.");
+      return;
+    }
     if (!wantConnected) {
       setState("disconnected", "");
       return;
     }
     setState("reconnecting...", "down");
-    retryTimer = setTimeout(start, retryDelayMs);
-    retryDelayMs = Math.min(retryDelayMs * 2, 10000);
+    scheduleRetry();
   };
+}
+
+// Heart-beats to the server, a watchdog for a silent server (a half-open connection never fires onclose by
+// itself), and a periodic REST re-read that repairs any event Pub/Sub lost.
+function startSocketTimers(mine, lastFrameAt) {
+  stopSocketTimers();
+  socketTimers.push(setInterval(() => {
+    if (mine.readyState === WebSocket.OPEN) mine.send("\n");
+  }, HEARTBEAT_MS));
+  socketTimers.push(setInterval(() => {
+    if (Date.now() - lastFrameAt() > SILENCE_LIMIT_MS) mine.close();
+  }, HEARTBEAT_MS));
+  socketTimers.push(setInterval(resync, RESYNC_MS));
+}
+
+function stopSocketTimers() {
+  for (const timer of socketTimers) clearInterval(timer);
+  socketTimers = [];
+}
+
+// Only the job list: admin reads are written to the audit log, so they happen on connect and on Refresh only.
+async function resync() {
+  if (loading) return;
+  try {
+    await loadJobs();
+  } catch (error) {
+    showMessage(error.message);
+  }
+}
+
+// Exponential backoff with jitter: the wait is random between half and all of the current delay, so many open
+// dashboards do not all reconnect in the same second after a restart.
+function scheduleRetry() {
+  const wait = retryDelayMs / 2 + Math.random() * retryDelayMs / 2;
+  retryTimer = setTimeout(start, wait);
+  retryDelayMs = Math.min(retryDelayMs * 2, MAX_RETRY_MS);
 }
 
 // ---------- start / stop ----------
@@ -309,6 +376,7 @@ function openSocket() {
 function closeSocket() {
   const old = socket;
   socket = null;
+  stopSocketTimers();
   if (old) old.close();
 }
 
@@ -328,8 +396,7 @@ async function start() {
   } catch (error) {
     // The server is unreachable: try again later.
     setState("reconnecting...", "down");
-    retryTimer = setTimeout(start, retryDelayMs);
-    retryDelayMs = Math.min(retryDelayMs * 2, 10000);
+    scheduleRetry();
   }
 }
 
@@ -339,6 +406,12 @@ document.getElementById("connect").addEventListener("click", () => {
   accessToken = els.token.value.trim();
   if (!accessToken) {
     showMessage("Paste a token first.");
+    return;
+  }
+  // A JWT is three base64url parts. Anything else (a line break, a colon) could add headers to the CONNECT frame.
+  if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(accessToken)) {
+    accessToken = "";
+    showMessage("That does not look like an access token.");
     return;
   }
   showMessage("");
