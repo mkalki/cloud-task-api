@@ -19,6 +19,7 @@ import com.mkalki.cloudtaskapi.job.exception.InvalidJobRequestException;
 import com.mkalki.cloudtaskapi.job.exception.PayloadTooLargeException;
 import com.mkalki.cloudtaskapi.job.handler.SubmitContext;
 import com.mkalki.cloudtaskapi.queue.QueueService;
+import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import com.mkalki.cloudtaskapi.service.AuditService;
 import com.mkalki.cloudtaskapi.workflow.JobDependencyRepository.Dependency;
 import com.mkalki.cloudtaskapi.workflow.dto.CreateWorkflowRequest;
@@ -70,6 +71,7 @@ public class WorkflowService {
     private final ObjectMapper objectMapper;
     private final Clock clock;
     private final TransactionTemplate transactionTemplate;
+    private final JobEventPublisher eventPublisher;
 
     public WorkflowService(
             WorkflowRepository workflowRepository,
@@ -85,8 +87,10 @@ public class WorkflowService {
             RequestContextProvider requestContextProvider,
             ObjectMapper objectMapper,
             Clock clock,
-            PlatformTransactionManager transactionManager
+            PlatformTransactionManager transactionManager,
+            JobEventPublisher eventPublisher
     ) {
+        this.eventPublisher = eventPublisher;
         this.workflowRepository = workflowRepository;
         this.jobRepository = jobRepository;
         this.dependencies = dependencies;
@@ -164,6 +168,8 @@ public class WorkflowService {
             }
 
             int count = stateMachine.cancelWorkflow(id, now);
+            // The workflow lock is held, so every job in `active` has just become CANCELLED.
+            eventPublisher.publishAll(active, JobStatus.CANCELLED);
             ObjectNode changes = objectMapper.createObjectNode();
             changes.put("workflowId", id.toString());
             changes.put("cancelledJobs", count);
@@ -228,6 +234,9 @@ public class WorkflowService {
         changes.put("dependencies", edgeRequests.size());
         auditService.log(AuditAction.WORKFLOW_SUBMITTED, AuditResourceType.WORKFLOW, null, changes);
 
+        eventPublisher.publishAll(idsWithStatus(jobs, JobStatus.PENDING), JobStatus.PENDING);
+        eventPublisher.publishAll(idsWithStatus(jobs, JobStatus.BLOCKED), JobStatus.BLOCKED);
+
         List<ReadyJob> roots = jobs.stream()
                 .filter(job -> job.getStatus() == JobStatus.PENDING)
                 .map(job -> new ReadyJob(job.getId(), job.getPriority(), job.getRunAt()))
@@ -272,6 +281,10 @@ public class WorkflowService {
                 workflow.getCreatedAt(),
                 jobs.stream().map(WorkflowService::toJobResponse).toList(),
                 edges);
+    }
+
+    private static List<UUID> idsWithStatus(List<Job> jobs, JobStatus status) {
+        return jobs.stream().filter(job -> job.getStatus() == status).map(Job::getId).toList();
     }
 
     private static WorkflowJobResponse toJobResponse(Job job) {

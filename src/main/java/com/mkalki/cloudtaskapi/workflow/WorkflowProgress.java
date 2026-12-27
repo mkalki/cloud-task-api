@@ -6,6 +6,7 @@ import com.mkalki.cloudtaskapi.job.JobStateMachine;
 import com.mkalki.cloudtaskapi.job.JobStatus;
 import com.mkalki.cloudtaskapi.job.QueueEntry;
 import com.mkalki.cloudtaskapi.queue.QueueService;
+import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -54,14 +55,17 @@ public class WorkflowProgress {
     private final JobRepository jobRepository;
     private final JobStateMachine stateMachine;
     private final QueueService queueService;
+    private final JobEventPublisher eventPublisher;
 
     public WorkflowProgress(
             WorkflowRepository workflowRepository,
             JobDependencyRepository dependencies,
             JobRepository jobRepository,
             JobStateMachine stateMachine,
-            QueueService queueService
+            QueueService queueService,
+            JobEventPublisher eventPublisher
     ) {
+        this.eventPublisher = eventPublisher;
         this.workflowRepository = workflowRepository;
         this.dependencies = dependencies;
         this.jobRepository = jobRepository;
@@ -101,6 +105,8 @@ public class WorkflowProgress {
                 log.info("job unblocked jobId={} parentJobId={}", child.getId(), parentId);
             }
         }
+        // Events leave after the commit, with the children's rows in their new status.
+        eventPublisher.publishAll(ready.stream().map(ReadyJob::id).toList(), JobStatus.PENDING);
         return ready;
     }
 
@@ -116,6 +122,11 @@ public class WorkflowProgress {
         int failed = stateMachine.markUpstreamFailed(descendants, now);
         if (failed > 0) {
             log.warn("upstream failed jobs={} deadJobId={}", failed, deadJobId);
+            // Includes descendants that were already UPSTREAM_FAILED (another parent died earlier): a repeated
+            // event for the same status is harmless to the dashboard.
+            eventPublisher.publishAll(
+                    jobRepository.findIdsByIdInAndStatus(descendants, JobStatus.UPSTREAM_FAILED),
+                    JobStatus.UPSTREAM_FAILED);
         }
         return failed;
     }
@@ -147,6 +158,7 @@ public class WorkflowProgress {
         Map<UUID, List<UUID>> parents = dependencies.parentsByJob(workflowId);
 
         List<ReadyJob> ready = new ArrayList<>();
+        List<UUID> stillBlocked = new ArrayList<>();
         Set<UUID> decided = new HashSet<>();
         boolean changed = true;
         while (changed) {
@@ -169,11 +181,15 @@ public class WorkflowProgress {
                 if (pending == 0 && stateMachine.unblock(id, now)) {
                     status.put(id, JobStatus.PENDING);
                     ready.add(new ReadyJob(id, priority.get(id), now));
+                } else {
+                    stillBlocked.add(id);
                 }
                 log.info("job re-opened after admin retry jobId={} pendingParents={} retriedJobId={}",
                         id, pending, reopenedJobId);
             }
         }
+        eventPublisher.publishAll(stillBlocked, JobStatus.BLOCKED);
+        eventPublisher.publishAll(ready.stream().map(ReadyJob::id).toList(), JobStatus.PENDING);
         return ready;
     }
 
@@ -192,6 +208,7 @@ public class WorkflowProgress {
         if (entry.isEmpty() || !stateMachine.unblock(jobId, now)) {
             return Optional.empty();
         }
+        eventPublisher.publish(jobId, JobStatus.PENDING);
         return Optional.of(new ReadyJob(jobId, entry.get(0).getPriority(), now));
     }
 

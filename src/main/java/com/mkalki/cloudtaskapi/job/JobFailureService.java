@@ -1,6 +1,7 @@
 package com.mkalki.cloudtaskapi.job;
 
 import com.mkalki.cloudtaskapi.queue.QueueService;
+import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import com.mkalki.cloudtaskapi.workflow.WorkflowProgress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +44,7 @@ public class JobFailureService {
     private final QueueService queueService;
     private final Clock clock;
     private final TransactionTemplate transactionTemplate;
+    private final JobEventPublisher eventPublisher;
 
     public JobFailureService(
             JobAttemptRepository attemptRepository,
@@ -52,8 +54,10 @@ public class JobFailureService {
             RetryPolicy retryPolicy,
             QueueService queueService,
             Clock clock,
-            PlatformTransactionManager transactionManager
+            PlatformTransactionManager transactionManager,
+            JobEventPublisher eventPublisher
     ) {
+        this.eventPublisher = eventPublisher;
         this.attemptRepository = attemptRepository;
         this.jobRepository = jobRepository;
         this.stateMachine = stateMachine;
@@ -94,6 +98,8 @@ public class JobFailureService {
                 return FailureResult.FENCED;
             }
             attemptRepository.save(attemptRow(run, now, outcome, storedError));
+            // Sent after the transaction commits, and never when it rolls back.
+            eventPublisher.publish(run.jobId(), dead ? JobStatus.DEAD : JobStatus.PENDING);
             if (workflowId.isPresent()) {
                 workflowProgress.parentDied(run.jobId(), now);
             }
@@ -150,6 +156,7 @@ public class JobFailureService {
                 attemptRepository.save(new JobAttempt(
                         job.getId(), attempt, workerId, startedAt, now,
                         JobAttemptOutcome.WORKER_LOST, error, durationMs));
+                eventPublisher.publish(job.getId(), dead ? JobStatus.DEAD : JobStatus.PENDING);
                 if (deadInWorkflow) {
                     workflowProgress.parentDied(job.getId(), now);
                 }

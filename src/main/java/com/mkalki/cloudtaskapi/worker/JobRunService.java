@@ -7,6 +7,7 @@ import com.mkalki.cloudtaskapi.job.JobAttemptRepository;
 import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobStateMachine;
 import com.mkalki.cloudtaskapi.job.JobStatus;
+import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import com.mkalki.cloudtaskapi.workflow.ReadyJob;
 import com.mkalki.cloudtaskapi.workflow.WorkflowProgress;
 import org.slf4j.Logger;
@@ -39,6 +40,7 @@ public class JobRunService {
     private final WorkflowProgress workflowProgress;
     private final Clock clock;
     private final TransactionTemplate transactionTemplate;
+    private final JobEventPublisher eventPublisher;
 
     public JobRunService(
             JobRepository jobRepository,
@@ -46,8 +48,10 @@ public class JobRunService {
             JobStateMachine stateMachine,
             WorkflowProgress workflowProgress,
             Clock clock,
-            PlatformTransactionManager transactionManager
+            PlatformTransactionManager transactionManager,
+            JobEventPublisher eventPublisher
     ) {
+        this.eventPublisher = eventPublisher;
         this.jobRepository = jobRepository;
         this.attemptRepository = attemptRepository;
         this.stateMachine = stateMachine;
@@ -77,6 +81,7 @@ public class JobRunService {
             return Optional.empty();
         }
         Job job = row.get();
+        eventPublisher.publish(id, JobStatus.RUNNING);
         return Optional.of(new ClaimedJob(
                 job.getId(),
                 job.getOwnerId(),
@@ -117,6 +122,10 @@ public class JobRunService {
             JobAttemptOutcome outcome = ok ? JobAttemptOutcome.SUCCEEDED : JobAttemptOutcome.FENCED;
             String error = ok ? null : "Result ignored (SUCCEEDED)";
             attemptRepository.save(attemptRow(job, finishedAt, outcome, error));
+            if (ok) {
+                // Sent after the transaction commits, and never when it rolls back.
+                eventPublisher.publish(job.id(), JobStatus.SUCCEEDED);
+            }
 
             // Only the run whose fenced update matched releases the children, so a duplicate completion
             // cannot decrement their counters twice.

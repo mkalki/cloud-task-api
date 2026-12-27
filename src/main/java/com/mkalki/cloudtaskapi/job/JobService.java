@@ -15,6 +15,7 @@ import com.mkalki.cloudtaskapi.job.exception.JobNotCancellableException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotFoundException;
 import com.mkalki.cloudtaskapi.job.handler.SubmitContext;
 import com.mkalki.cloudtaskapi.queue.QueueService;
+import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import com.mkalki.cloudtaskapi.service.AuditService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,6 +70,7 @@ public class JobService {
     private final Clock clock;
     private final TransactionTemplate transactionTemplate;
     private final QueueService queueService;
+    private final JobEventPublisher eventPublisher;
 
     public JobService(
             JobRepository jobRepository,
@@ -83,8 +85,10 @@ public class JobService {
             ObjectMapper objectMapper,
             Clock clock,
             PlatformTransactionManager transactionManager,
-            QueueService queueService
+            QueueService queueService,
+            JobEventPublisher eventPublisher
     ) {
+        this.eventPublisher = eventPublisher;
         this.jobRepository = jobRepository;
         this.attemptRepository = attemptRepository;
         this.activeJobLock = activeJobLock;
@@ -125,6 +129,7 @@ public class JobService {
             SubmitResult result = transactionTemplate.execute(status -> create(userId, key, validated));
             if (result.created()) {
                 enqueueQuietly(result.job());
+                eventPublisher.publish(result.job().id(), JobStatus.PENDING);
             }
             return result;
         } catch (DataIntegrityViolationException e) {
@@ -198,6 +203,8 @@ public class JobService {
 
             if (stateMachine.transitionIf(id, previous, JobStatus.CANCELLED, clock.instant())) {
                 Job cancelled = findOwnedJob(id);
+                // Sent after the transaction commits.
+                eventPublisher.publish(id, JobStatus.CANCELLED);
 
                 ObjectNode changes = objectMapper.createObjectNode();
                 changes.put("jobId", cancelled.getId().toString());

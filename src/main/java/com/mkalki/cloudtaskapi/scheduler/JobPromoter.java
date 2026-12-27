@@ -4,6 +4,7 @@ import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobStateMachine;
 import com.mkalki.cloudtaskapi.job.JobStatus;
 import com.mkalki.cloudtaskapi.queue.QueueService;
+import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Profile;
@@ -34,14 +35,17 @@ public class JobPromoter {
     private final JobStateMachine stateMachine;
     private final SchedulerProperties properties;
     private final Clock clock;
+    private final JobEventPublisher eventPublisher;
 
     public JobPromoter(
             QueueService queueService,
             JobRepository jobRepository,
             JobStateMachine stateMachine,
             SchedulerProperties properties,
-            Clock clock
+            Clock clock,
+            JobEventPublisher eventPublisher
     ) {
+        this.eventPublisher = eventPublisher;
         this.queueService = queueService;
         this.jobRepository = jobRepository;
         this.stateMachine = stateMachine;
@@ -59,6 +63,7 @@ public class JobPromoter {
                 if (stateMachine.transitionIf(id, JobStatus.PENDING, JobStatus.QUEUED, clock.instant())) {
                     queued.add(id);
                     log.info("job queued jobId={}", id);
+                    eventPublisher.publish(id, JobStatus.QUEUED);
                 } else {
                     dropIfNotRunnable(id);
                 }

@@ -10,6 +10,7 @@ import com.mkalki.cloudtaskapi.job.exception.JobInWorkflowException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotDeadException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotFoundException;
 import com.mkalki.cloudtaskapi.queue.QueueService;
+import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import com.mkalki.cloudtaskapi.service.AuditService;
 import com.mkalki.cloudtaskapi.workflow.ReadyJob;
 import com.mkalki.cloudtaskapi.workflow.WorkflowProgress;
@@ -55,6 +56,7 @@ public class AdminJobService {
     private final ObjectMapper objectMapper;
     private final Clock clock;
     private final TransactionTemplate transactionTemplate;
+    private final JobEventPublisher eventPublisher;
 
     public AdminJobService(
             JobRepository jobRepository,
@@ -64,8 +66,10 @@ public class AdminJobService {
             AuditService auditService,
             ObjectMapper objectMapper,
             Clock clock,
-            PlatformTransactionManager transactionManager
+            PlatformTransactionManager transactionManager,
+            JobEventPublisher eventPublisher
     ) {
+        this.eventPublisher = eventPublisher;
         this.jobRepository = jobRepository;
         this.stateMachine = stateMachine;
         this.workflowProgress = workflowProgress;
@@ -116,6 +120,7 @@ public class AdminJobService {
             if (!stateMachine.reopen(id, now)) {
                 throw new JobNotDeadException("Job is " + currentStatus(id) + ", only a DEAD job can be retried");
             }
+            eventPublisher.publish(id, JobStatus.PENDING);
             List<ReadyJob> ready = workflowId == null
                     ? List.of()
                     : workflowProgress.reopenDescendants(workflowId, id, now);
