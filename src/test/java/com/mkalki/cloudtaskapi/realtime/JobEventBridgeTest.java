@@ -8,10 +8,14 @@ import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.connection.DefaultMessage;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 
+import org.mockito.ArgumentCaptor;
+
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -60,6 +64,27 @@ class JobEventBridgeTest {
 
         verify(template).convertAndSendToUser("42", "/queue/job-events", event);
         verify(template).convertAndSend("/topic/admin/events", event);
+    }
+
+    @Test
+    void extraFieldsInTheRedisMessageNeverReachTheBrowser() throws Exception {
+        UUID jobId = UUID.randomUUID();
+        receive("""
+                {"jobId":"%s","ownerId":42,"type":"http.webhook","status":"DEAD","attempt":3,
+                 "ts":"2026-01-01T00:00:00Z","payload":{"url":"https://secret.example/hook?token=abc"},
+                 "lastError":"boom","url":"https://secret.example"}
+                """.formatted(jobId));
+
+        ArgumentCaptor<Object> toUser = ArgumentCaptor.forClass(Object.class);
+        ArgumentCaptor<Object> toAdmin = ArgumentCaptor.forClass(Object.class);
+        verify(template).convertAndSendToUser(eq("42"), eq("/queue/job-events"), toUser.capture());
+        verify(template).convertAndSend(eq("/topic/admin/events"), toAdmin.capture());
+        for (Object sent : List.of(toUser.getValue(), toAdmin.getValue())) {
+            String json = mapper.writeValueAsString(sent);
+            assertThat(mapper.readTree(json).fieldNames()).toIterable()
+                    .containsExactlyInAnyOrder("jobId", "ownerId", "type", "status", "attempt", "ts");
+            assertThat(json).doesNotContain("secret.example", "boom", "token");
+        }
     }
 
     @Test

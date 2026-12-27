@@ -34,6 +34,8 @@ final class StompTestClient implements AutoCloseable {
         result.client.setMessageConverter(new MappingJackson2MessageConverter());
 
         StompHeaders connectHeaders = new StompHeaders();
+        // This client has no scheduler to send heart-beats with, so it asks for none (the server offers 10 s).
+        connectHeaders.setHeartbeat(new long[]{0, 0});
         if (token != null) {
             connectHeaders.add("Authorization", "Bearer " + token);
         }
@@ -68,8 +70,8 @@ final class StompTestClient implements AutoCloseable {
         return result;
     }
 
-    void subscribe(String destination) {
-        connected.join().subscribe(destination, new StompFrameHandler() {
+    StompSession.Subscription subscribe(String destination) {
+        return connected.join().subscribe(destination, new StompFrameHandler() {
             @Override
             public Type getPayloadType(StompHeaders headers) {
                 return Map.class;
@@ -86,6 +88,10 @@ final class StompTestClient implements AutoCloseable {
     boolean receivedJob(String jobId, String status) {
         return received.stream().anyMatch(event ->
                 jobId.equals(event.get("jobId")) && status.equals(event.get("status")));
+    }
+
+    long countFor(String jobId) {
+        return received.stream().filter(event -> jobId.equals(event.get("jobId"))).count();
     }
 
     boolean receivedAnythingFor(String jobId) {
