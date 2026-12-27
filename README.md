@@ -94,6 +94,25 @@ flowchart LR
 - **Cancel.** `POST /workflows/{id}/cancel` cancels every unfinished job. Running ones stop at their next lease renewal. A single job of a workflow cannot be cancelled or deleted on its own (`409`).
 - **Status** is derived from the jobs: `RUNNING` while any job can still run, then `SUCCEEDED`, `CANCELLED` or `FAILED`.
 
+### Live dashboard (WebSocket)
+
+Open `http://localhost:8080/dashboard.html`, paste an access token from `POST /api/v1/auth/login` and press Connect.
+
+```mermaid
+flowchart LR
+    W[worker / scheduler / api] -- "status change committed" --> P[JobEventPublisher]
+    P -- "PUBLISH job-events" --> R[(Redis Pub/Sub)]
+    R --> B1[JobEventBridge on API 1]
+    R --> B2[JobEventBridge on API 2]
+    B1 -- "/user/queue/job-events (owner only)" --> U[Browser]
+    B1 -- "/topic/admin/events (DEAD, admins only)" --> A[Admin browser]
+```
+
+- **Event:** `{jobId, workflowId?, ownerId, type, status, attempt, ts}`. No payload, no error text.
+- **After commit only:** a change that rolls back is never announced. A Redis failure is logged and dropped; it never fails a job.
+- **Auth:** STOMP endpoint `/ws`. The JWT goes in the CONNECT frame's `Authorization: Bearer ...` header and is checked with the same `JwtService` as REST. SUBSCRIBE is allowed to `/user/queue/job-events` (your own events) and, for `ROLE_ADMIN`, `/topic/admin/events`. Everything else, and every SEND, is refused.
+- **Lossy by design:** Pub/Sub keeps nothing. The dashboard re-reads `GET /api/v1/jobs` every time it connects or reconnects and buffers live events during that read (ADR 009). Admins also see queue depths and live workers, read over REST on connect and on Refresh.
+
 Design decisions are recorded in [`docs/adr/`](docs/adr/).
 
 ---
@@ -116,6 +135,7 @@ Design decisions are recorded in [`docs/adr/`](docs/adr/).
 - **Task management:** Create, read, update and soft-delete tasks, with pagination, sorting, filters (status, priority, title, due date range) and keyword search.
 - **Background jobs:** Submit jobs with priority, delay or `runAt`, retry limit, timeout and an optional `Idempotency-Key`. Each user is limited to 1000 active jobs.
 - **Workflows:** Submit up to 100 jobs with dependencies. They run in dependency order with parallel branches; a dead job fails its descendants, and an admin retry re-opens them.
+- **Live dashboard:** `dashboard.html` shows your jobs changing status in real time over STOMP/WebSocket, fed through Redis Pub/Sub from every role. Each user receives only their own events; admins also see dead jobs, queue depths and workers.
 - **Reliable execution:** Priority and delayed queues, leases with fencing, retries with full-jitter backoff, a dead-letter queue with admin retry and delete, and automatic recovery of jobs from crashed workers.
 - **Safe handlers:** Job types are an allowlist. `http.webhook` blocks private, loopback and link-local addresses (including cloud metadata), re-checks every redirect, and resolves DNS only to validated addresses. Payloads are validated at submit and again at run time.
 - **Traffic control & auditing:** Token-bucket rate limiting per user (default 100 requests per minute, returns `429` with `Retry-After`; auth and actuator paths are excluded), request limits of 72 KB on `POST /api/v1/jobs` and 1 MB on `POST /api/v1/workflows`, and audit log rows with user, IP address and User-Agent for registration, login, logout, token refresh, task changes, job and workflow submit and cancel, and admin actions.
@@ -371,6 +391,7 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 - **In-memory Bucket4j vs. a distributed store:** Per-user token buckets live in a `ConcurrentHashMap` in the API process. This adds no network call per request. The cost: limits are per JVM, so they are not shared across API replicas and reset on every restart.
 - **Synchronous audit logging vs. events:** Task changes, job submit and cancel, registration, token refresh and logout write their audit row in the same database transaction as the change. A change cannot commit without its audit row. The cost: one extra insert on each of these requests.
 - **Dependency counter vs. polling parents:** Each workflow job stores how many parents it still waits for, and the parent's success decrements it in the same transaction (ADR 008). A child is released the moment its last parent commits, with no scan. The cost: one row lock per workflow serializes successes inside the same workflow, and the counter must stay right, so the reconciler releases any `BLOCKED` job whose counter is 0.
+- **Lossy Pub/Sub events vs. a durable stream:** Live updates go through Redis Pub/Sub, which stores nothing (ADR 009). It adds no table, no trimming and no acknowledgements. The cost: an event published while an API instance is disconnected is gone, so the dashboard re-reads the job list over REST on every (re)connect, and every API instance receives every event.
 - **Polling workers vs. push:** Workers poll `jobs:ready` every 200 ms after finding work, backing off to 1 s when idle. This keeps the worker simple and needs no Redis pub/sub. The cost: up to about 1 s of extra latency before an idle worker picks up a job.
 
 ---
@@ -384,6 +405,7 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 - **Priority starvation:** Low-priority jobs can wait indefinitely while higher-priority jobs keep arriving.
 - **Workflows:** There is no list endpoint (`GET /workflows/{id}` only), no per-job delay inside a workflow, and no way to cancel or delete one job of a workflow on its own. A workflow job's payload is shown by `GET /jobs/{id}`, not by the workflow.
 - **Observability gaps:** There are no custom job or queue metrics. The worker is not scraped by Prometheus, and Grafana is not provisioned automatically.
+- **Live dashboard:** Events can be lost or arrive out of order; the table is only exact right after a (re)connect. The JWT is checked when the socket connects, so an open socket keeps receiving events after the token expires. The page lists the newest 100 jobs.
 - **No real email:** `tasks.daily-digest` uses `LoggingEmailSender`, which only logs that a message would be sent. Users have no email address field.
 
 ---
@@ -392,7 +414,6 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 
 Planned work, **not implemented**:
 
-- [ ] **Real-time dashboard (F6):** Per-user WebSocket updates of job status.
 - [ ] **Job observability (F7):** Low-cardinality job and queue metrics (by `type`, `status`, `queue`, `outcome`), worker scraping, and Grafana panels for them.
 - [ ] **Scale, chaos and load tests (F8):** Measured throughput and recovery under worker and Redis failures.
 - [ ] **Recurring jobs (F9):** Cron-style schedules.
