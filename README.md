@@ -311,6 +311,45 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 
 ---
 
+## Architectural Trade-offs
+
+- **Monolith with role profiles vs. microservices:** One codebase and one Docker image run as `api`, `scheduler` or `worker`. Workers scale on their own (`--scale worker=N`) without network APIs or contracts between services. New code lives in feature packages (`job`, `queue`, `scheduler`, `worker`). The cost: all roles share one database and are deployed together, and a worker still starts the web server and security chain.
+- **PostgreSQL as source of truth, Redis as a rebuildable queue:** Every job state lives in PostgreSQL. Redis only holds sorted-set queues, which the reconciler rebuilds from the database (ADR 002). A Redis wipe loses no jobs. The cost: every change writes to both stores, and a job missing from Redis waits up to one reconcile interval (60 s) before it is enqueued again.
+- **Leases and fencing vs. Redis locks:** Correctness comes from conditional SQL updates (`WHERE status = 'RUNNING' AND attempt = ? AND locked_by = ?`), not from a lock or TTL (ADR 003). A worker that lost its lease cannot overwrite a newer result. The cost: delivery is at-least-once, so handlers must be idempotent, and a crashed worker's job waits for its lease (30 s) to expire before it is recovered.
+- **Dead-letter queue as a status vs. a separate queue:** A dead job is a `DEAD` row with its full attempt history, queryable and retryable through the admin API (ADR 006). There is no second structure to keep consistent. The cost: dead jobs stay in the main `jobs` table until an admin deletes them or a cleanup job removes their attempts.
+- **Stateless JWT with rotating refresh tokens vs. server-side sessions:** Any instance can verify an access token without shared session storage. Refresh tokens are stored as SHA-256 hashes and rotated on every use, so logout and reuse are enforced in the database. The cost: an access token cannot be revoked; it stays valid until it expires (1 hour by default).
+- **In-memory Bucket4j vs. a distributed store:** Per-user token buckets live in a `ConcurrentHashMap` in the API process. This adds no network call per request. The cost: limits are per JVM, so they are not shared across API replicas and reset on every restart.
+- **Synchronous audit logging vs. events:** Task changes, job submit and cancel, registration, token refresh and logout write their audit row in the same database transaction as the change. A change cannot commit without its audit row. The cost: one extra insert on each of these requests.
+- **Polling workers vs. push:** Workers poll `jobs:ready` every 200 ms after finding work, backing off to 1 s when idle. This keeps the worker simple and needs no Redis pub/sub. The cost: up to about 1 s of extra latency before an idle worker picks up a job.
+
+---
+
+## Known Limitations
+
+- **Single-host deployment:** Compose runs every service on one EC2 instance. The host is a single point of failure, and each deploy rebuilds and restarts the app container, so the API is briefly unavailable.
+- **Single database and Redis:** One PostgreSQL instance with no replicas, and only the application's default HikariCP pool (no PgBouncer). One Redis instance with no replication. While Redis is down, jobs are accepted but not promoted or run, and `/actuator/health` returns `503`.
+- **Rate limiting:** Bucket state is per process, resets on restart, and is never evicted (one bucket per user who has made a request). `/api/v1/auth/**` is excluded, so login attempts are not rate limited.
+- **At-least-once delivery:** A job can run twice after a worker crash or lost lease. `http.webhook` receivers should deduplicate on `X-Request-Id`.
+- **Priority starvation:** Low-priority jobs can wait indefinitely while higher-priority jobs keep arriving.
+- **Observability gaps:** There are no custom job or queue metrics. The worker is not scraped by Prometheus, and Grafana is not provisioned automatically.
+- **No real email:** `tasks.daily-digest` uses `LoggingEmailSender`, which only logs that a message would be sent. Users have no email address field.
+
+---
+
+## Future Enhancements
+
+Planned work, **not implemented**:
+
+- [ ] **Workflows (F5):** Jobs that depend on other jobs (DAGs). The `BLOCKED` and `UPSTREAM_FAILED` statuses exist in the state model, but no API uses them yet.
+- [ ] **Real-time dashboard (F6):** Per-user WebSocket updates of job status.
+- [ ] **Job observability (F7):** Low-cardinality job and queue metrics (by `type`, `status`, `queue`, `outcome`), worker scraping, and Grafana panels for them.
+- [ ] **Scale, chaos and load tests (F8):** Measured throughput and recovery under worker and Redis failures.
+- [ ] **Recurring jobs (F9):** Cron-style schedules.
+- [ ] **Hardening and deploy (F10):** Including Redis-backed rate limiting shared across replicas, and a rate limit on login.
+- [ ] **Docs and interview pack (F11).**
+
+---
+
 ## License & Author
 
 Distributed under the MIT License. See [LICENSE](LICENSE) for more information.
