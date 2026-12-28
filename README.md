@@ -159,6 +159,7 @@ Design decisions are recorded in [`docs/adr/`](docs/adr/).
 - **Traffic control & auditing:** Token-bucket rate limiting per user (default 100 requests per minute, returns `429` with `Retry-After`; auth and actuator paths are excluded), request limits of 72 KB on `POST /api/v1/jobs` and 1 MB on `POST /api/v1/workflows`, and audit log rows with user, IP address and User-Agent for registration, login, logout, token refresh, task changes, job and workflow submit and cancel, and admin actions.
 - **Versioned schema migrations:** Flyway applies migrations at startup. Hibernate only validates the schema (`ddl-auto=validate`). The `app` service owns migrations; `worker` has Flyway disabled.
 - **Observability:** Actuator health (database and Redis); Prometheus metrics for queue depths, throughput by outcome, retries, attempt duration, schedule lag, lease expirations, live workers and the DEAD count, scraped from the app and every worker replica; a provisioned Grafana jobs dashboard; log lines tagged with `jobId`, `workerId` and `attempt`.
+- **Chaos and load tests:** Scripts kill workers and the scheduler, restart and flush Redis, pause PostgreSQL and race 50 duplicate submits, then check that no job was lost or completed twice. A load harness measures throughput and latency (see Performance).
 
 ---
 
@@ -445,6 +446,39 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 - workflows: a diamond on two workers, failure propagation, admin retry, duplicate completions, a lost enqueue, cancel and ownership. The DAG validator also runs against 200 random DAGs and 200 random graphs with a cycle;
 - the webhook handler and its SSRF protections.
 
+### Chaos and load tests
+
+The scripts need Docker, Python 3, bash (Git Bash on Windows) and the `.env` file. They run in their own Compose project (`cloudtask-harness`, API on `127.0.0.1:18080`) and delete only that project's volumes.
+
+```bash
+bash scripts/chaos/run-all.sh          # every fault scenario; each prints PASS or FAIL
+bash scripts/chaos/d-flush-redis.sh    # one scenario (KEEP_STACK=1 keeps the containers for inspection)
+bash scripts/load/run.sh               # load test, results in target/load/results.csv
+bash scripts/load/f8-suite.sh          # the full measurement suite behind docs/BENCHMARKS.md (about 2 hours)
+```
+
+| Scenario | Fault | Expected |
+|---|---|---|
+| `a-kill-worker` | `SIGKILL` one of two workers mid-job | Its jobs end `WORKER_LOST`, then succeed on the other worker |
+| `b-kill-scheduler` | Scheduler down for 60 s | Due jobs wait as `PENDING`, then all run |
+| `c-restart-redis` | Redis restart during submits | All accepted jobs succeed |
+| `d-flush-redis` | `FLUSHALL` mid-load | The reconciler rebuilds the queues from PostgreSQL |
+| `e-pause-postgres` | PostgreSQL frozen for 20 s | Submits retry with their `Idempotency-Key`; all jobs succeed |
+| `f-idempotency` | 50 concurrent submits with one key | One `201`, 49 `200`, one job, one attempt |
+
+Every scenario checks that no accepted job is missing, all jobs succeed, no job has two `SUCCEEDED` attempts, and no workflow job started before its parents succeeded. All six scenarios passed on the author's laptop before the promoter fix described under Performance; a rerun after the fix is pending.
+
+### Performance
+
+Measured on one Windows laptop (4 cores, 8 GB RAM) where the API, scheduler, workers, PostgreSQL, Redis and the load generator all share the same CPUs, with `demo.work` jobs that sleep 50 ms. Full tables, method and caveats are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+- Throughput levels off at about 47 to 56 jobs/s with 1, 2 and 3 workers (medians of 3 runs). More workers did not help.
+- The limit is the scheduler's promote loop: it moves 100 jobs per round, one database transaction per job, then waits 1 s. A second scheduler container raised the rate to 85 jobs/s in one drain run. Disk flushes in PostgreSQL are not the limit.
+- Below saturation (20 submits per second) a job takes about 1 to 2 s from submit to finish, mostly waiting for the next promote run and worker poll.
+- The load test found a real bug (a worker could drop a job the scheduler had just promoted, delaying it up to 60 s). It is fixed and covered by a test.
+
+These are measurements of this setup, not capacity claims. They will be measured again at the end of the project.
+
 ---
 
 ## Architectural Trade-offs
@@ -480,7 +514,6 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 
 Planned work, **not implemented**:
 
-- [ ] **Scale, chaos and load tests (F8):** Measured throughput and recovery under worker and Redis failures.
 - [ ] **Recurring jobs (F9):** Cron-style schedules.
 - [ ] **Hardening and deploy (F10):** Including Redis-backed rate limiting shared across replicas, and a rate limit on login.
 - [ ] **Docs and interview pack (F11).**
