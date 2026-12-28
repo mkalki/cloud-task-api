@@ -35,7 +35,9 @@ gives one job (the log line says `skippedFires=1439`).
 **Crash between the claim and the job.** The fire row then has `job_id IS NULL`. Every poll looks for such rows that
 are older than 30 s (and younger than 10 min) and creates the job. The Idempotency-Key makes this safe: a job that
 already exists is returned, never duplicated. A fire that can never succeed (active-job limit reached, template no
-longer valid) is marked with `skipped_reason` so it is not retried.
+longer valid) is marked with `skipped_reason` so it is not retried. A fire that still has no job when the 10 min window
+ends (the submit kept failing) is also marked skipped (`job not created within the repair window`), so no fire stays
+open for ever (F9 audit, F9-A2).
 
 ## Alternatives considered
 | Option | Pros | Cons |
@@ -54,9 +56,14 @@ longer valid) is marked with `skipped_reason` so it is not retried.
   of long-lived schedules is not done yet.
 - The minimum interval between fires is 1 minute (`cloudtask.schedules.min-interval`), so a catch-up loop over a long
   outage stays short.
-- Daylight saving: the cron is read in the schedule's IANA time zone by Spring's `CronExpression`. A daily 09:00
-  Berlin schedule fires at 08:00Z before the spring change and 07:00Z after it. A time inside the skipped hour fires
-  once that day.
+- Daylight saving (changed by the F9 audit, F9-A1): `CronSchedule` matches the cron against the **wall-clock time**
+  (`LocalDateTime`) of the schedule's IANA zone, and the JDK turns the match into an instant, which is stored in UTC.
+  The rule is "every matching wall-clock time fires once". A daily 09:00 Berlin schedule fires at 08:00Z before the
+  spring change and 07:00Z after it. A time inside the skipped hour (02:30 on the spring day) fires once, at 03:30
+  local. A time that happens twice on the autumn night fires at the first one only. Spring's `ZonedDateTime`
+  arithmetic, used before the audit, skipped the spring day and fired a daily 02:30 job twice in autumn. The cost of
+  the rule: an hourly or every-minute cron pauses for the repeated hour in autumn (the second 02:00 to 02:59 is the
+  same wall-clock time again).
 - A skipped fire (job could not be created) leaves a row with `skipped_reason`, visible with a query. There is no API
   for it yet.
 - Tests: `ScheduleIntegrationTest` (several threads polling together, one job per fire time; one-day downtime; DST;
