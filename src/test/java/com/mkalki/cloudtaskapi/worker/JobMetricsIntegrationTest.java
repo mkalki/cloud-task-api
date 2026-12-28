@@ -29,7 +29,11 @@ class JobMetricsIntegrationTest extends WorkerTestSupport {
     private static final Pattern UUID_LIKE =
             Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
 
-    private static final Set<String> ALLOWED_TAG_KEYS = Set.of("type", "outcome", "queue");
+    /**
+     * Our tags, plus "le": the upper bound of a histogram bucket. Its values are the fixed bucket list in JobMetrics,
+     * so it is bounded too (Prometheus uses the same label on the _bucket series).
+     */
+    private static final Set<String> ALLOWED_TAG_KEYS = Set.of("type", "outcome", "queue", "le");
 
     @Autowired
     private MeterRegistry registry;
