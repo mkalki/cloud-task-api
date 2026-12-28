@@ -1,5 +1,6 @@
 package com.mkalki.cloudtaskapi.job;
 
+import com.mkalki.cloudtaskapi.metrics.JobMetrics;
 import com.mkalki.cloudtaskapi.queue.QueueService;
 import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import com.mkalki.cloudtaskapi.workflow.WorkflowProgress;
@@ -45,6 +46,7 @@ public class JobFailureService {
     private final Clock clock;
     private final TransactionTemplate transactionTemplate;
     private final JobEventPublisher eventPublisher;
+    private final JobMetrics metrics;
 
     public JobFailureService(
             JobAttemptRepository attemptRepository,
@@ -55,9 +57,11 @@ public class JobFailureService {
             QueueService queueService,
             Clock clock,
             PlatformTransactionManager transactionManager,
-            JobEventPublisher eventPublisher
+            JobEventPublisher eventPublisher,
+            JobMetrics metrics
     ) {
         this.eventPublisher = eventPublisher;
+        this.metrics = metrics;
         this.attemptRepository = attemptRepository;
         this.jobRepository = jobRepository;
         this.stateMachine = stateMachine;
@@ -105,6 +109,13 @@ public class JobFailureService {
             }
             return dead ? FailureResult.DEAD : FailureResult.RETRY_SCHEDULED;
         });
+
+        // Counted after the commit, so a rolled-back result is never counted.
+        metrics.attemptFinished(run.type(), result == FailureResult.FENCED ? JobAttemptOutcome.FENCED : outcome,
+                Duration.ofMillis(Math.max(0, Duration.between(run.startedAt(), now).toMillis())));
+        if (result == FailureResult.RETRY_SCHEDULED) {
+            metrics.retryScheduled(run.type());
+        }
 
         switch (result) {
             case RETRY_SCHEDULED -> {
@@ -165,6 +176,10 @@ public class JobFailureService {
         });
         if (!Boolean.TRUE.equals(recovered)) {
             return false;
+        }
+        metrics.workerLost(job.getType());
+        if (!dead) {
+            metrics.retryScheduled(job.getType());
         }
 
         if (dead) {

@@ -7,6 +7,7 @@ import com.mkalki.cloudtaskapi.job.JobAttemptRepository;
 import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobStateMachine;
 import com.mkalki.cloudtaskapi.job.JobStatus;
+import com.mkalki.cloudtaskapi.metrics.JobMetrics;
 import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import com.mkalki.cloudtaskapi.workflow.ReadyJob;
 import com.mkalki.cloudtaskapi.workflow.WorkflowProgress;
@@ -41,6 +42,7 @@ public class JobRunService {
     private final Clock clock;
     private final TransactionTemplate transactionTemplate;
     private final JobEventPublisher eventPublisher;
+    private final JobMetrics metrics;
 
     public JobRunService(
             JobRepository jobRepository,
@@ -49,9 +51,11 @@ public class JobRunService {
             WorkflowProgress workflowProgress,
             Clock clock,
             PlatformTransactionManager transactionManager,
-            JobEventPublisher eventPublisher
+            JobEventPublisher eventPublisher,
+            JobMetrics metrics
     ) {
         this.eventPublisher = eventPublisher;
+        this.metrics = metrics;
         this.jobRepository = jobRepository;
         this.attemptRepository = attemptRepository;
         this.stateMachine = stateMachine;
@@ -82,6 +86,8 @@ public class JobRunService {
         }
         Job job = row.get();
         eventPublisher.publish(id, JobStatus.RUNNING);
+        // run_at is when the job became due (submit time, retry time or unblock time), started_at is now.
+        metrics.scheduleLag(Duration.between(job.getRunAt(), job.getStartedAt()));
         return Optional.of(new ClaimedJob(
                 job.getId(),
                 job.getOwnerId(),
@@ -135,14 +141,24 @@ public class JobRunService {
             return new Success(ok, ready);
         });
 
+        // Counted after the commit, so a rolled-back result is never counted.
+        metrics.attemptFinished(job.type(),
+                success.accepted() ? JobAttemptOutcome.SUCCEEDED : JobAttemptOutcome.FENCED,
+                duration(job, finishedAt));
         workflowProgress.enqueue(success.ready());
         return success.accepted();
     }
 
     /** The lease was lost while the handler ran. The job row is not touched; only the attempt is recorded. */
     public void recordLostLease(ClaimedJob job) {
-        attemptRepository.save(attemptRow(job, clock.instant(), JobAttemptOutcome.FENCED,
+        Instant finishedAt = clock.instant();
+        attemptRepository.save(attemptRow(job, finishedAt, JobAttemptOutcome.FENCED,
                 "Lease lost: the handler was interrupted and no result was reported"));
+        metrics.attemptFinished(job.type(), JobAttemptOutcome.FENCED, duration(job, finishedAt));
+    }
+
+    private static Duration duration(ClaimedJob job, Instant finishedAt) {
+        return Duration.ofMillis(Math.max(0, Duration.between(job.startedAt(), finishedAt).toMillis()));
     }
 
     private JobAttempt attemptRow(ClaimedJob job, Instant finishedAt, JobAttemptOutcome outcome, String error) {

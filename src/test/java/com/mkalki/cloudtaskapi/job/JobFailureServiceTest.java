@@ -1,8 +1,11 @@
 package com.mkalki.cloudtaskapi.job;
 
+import com.mkalki.cloudtaskapi.job.handler.JobHandlerRegistry;
+import com.mkalki.cloudtaskapi.metrics.JobMetrics;
 import com.mkalki.cloudtaskapi.queue.QueueService;
 import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import com.mkalki.cloudtaskapi.workflow.WorkflowProgress;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -11,6 +14,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Random;
 import java.util.UUID;
 
@@ -56,7 +60,8 @@ class JobFailureServiceTest {
             queue,
             Clock.fixed(NOW, ZoneOffset.UTC),
             mock(PlatformTransactionManager.class),
-            events);
+            events,
+            new JobMetrics(new SimpleMeterRegistry(), new JobHandlerRegistry(List.of())));
 
     private final UUID id = UUID.randomUUID();
 

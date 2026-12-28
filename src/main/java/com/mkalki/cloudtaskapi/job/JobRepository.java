@@ -23,6 +23,9 @@ public interface JobRepository extends JpaRepository<Job, UUID>, JpaSpecificatio
     @Query("select j.status from Job j where j.id = :id")
     Optional<JobStatus> findStatusById(@Param("id") UUID id);
 
+    /** For the DEAD-count gauge (F7). Served by idx_jobs_status_run_at, whose first column is status. */
+    long countByStatus(JobStatus status);
+
     /**
      * One page for the queue reconciler. The database orders by id, so the last id returned is
      * the cursor for the next page. Only id, priority and run_at are read, never the payload.
