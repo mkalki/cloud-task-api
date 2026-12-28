@@ -22,6 +22,11 @@ public class WorkerTestConfig {
     }
 
     @Bean
+    MdcRecordingHandler mdcRecordingHandler() {
+        return new MdcRecordingHandler();
+    }
+
+    @Bean
     @Primary
     RecordingEmailSender recordingEmailSender() {
         return new RecordingEmailSender();
