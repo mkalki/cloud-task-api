@@ -9,14 +9,17 @@ import com.mkalki.cloudtaskapi.worker.WorkerHeartbeats;
 import com.mkalki.cloudtaskapi.worker.WorkerStatus;
 import io.micrometer.prometheusmetrics.PrometheusConfig;
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.RedisConnectionFailureException;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -33,8 +36,20 @@ class JobGaugesTest {
     private final WorkerHeartbeats heartbeats = mock(WorkerHeartbeats.class);
     private final MutableClock clock = new MutableClock(START);
 
+    private static final Duration READ_TIMEOUT = Duration.ofMillis(200);
+
+    private JobGauges gauges;
+
+    @AfterEach
+    void stopReaders() {
+        if (gauges != null) {
+            gauges.close();
+        }
+    }
+
     private void registerGauges() {
-        new JobGauges(registry, queue, jobs, heartbeats, new MetricsProperties(Duration.ofSeconds(5)), clock);
+        gauges = new JobGauges(registry, queue, jobs, heartbeats,
+                new MetricsProperties(Duration.ofSeconds(5), READ_TIMEOUT), clock);
     }
 
     private double depth(String queueName) {
@@ -90,6 +105,38 @@ class JobGaugesTest {
         verify(queue, times(1)).depths();
         // The DEAD count comes from PostgreSQL and is not affected by Redis being down.
         assertThat(registry.get(JobGauges.DEAD).gauge().value()).isEqualTo(2.0);
+    }
+
+    /**
+     * PostgreSQL down: Hikari waits 30 s for a connection. The scrape must not wait with it, or Prometheus times the
+     * whole scrape out and loses every metric of the process.
+     */
+    @Test
+    void aHangingReadDoesNotBlockTheScrapeAndNoSecondReadStarts() throws Exception {
+        CountDownLatch databaseBack = new CountDownLatch(1);
+        when(jobs.countByStatus(JobStatus.DEAD)).thenAnswer(invocation -> {
+            databaseBack.await();
+            return 4L;
+        });
+        when(queue.depths()).thenReturn(new QueueDepths(0, 1, 0));
+        registerGauges();
+
+        long start = System.nanoTime();
+        String scrape = registry.scrape();
+        Duration took = Duration.ofNanos(System.nanoTime() - start);
+
+        assertThat(took).isLessThan(READ_TIMEOUT.multipliedBy(5));
+        assertThat(scrape).contains("jobs_dead NaN").contains("jobs_queue_depth{queue=\"ready\"} 1.0");
+
+        // Still hanging: the next scrapes report NaN at once and do not pile up more reads.
+        assertThat(registry.get(JobGauges.DEAD).gauge().value()).isNaN();
+        clock.advance(Duration.ofSeconds(10));
+        assertThat(registry.get(JobGauges.DEAD).gauge().value()).isNaN();
+        verify(jobs, times(1)).countByStatus(JobStatus.DEAD);
+
+        databaseBack.countDown();
+        await().atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> assertThat(registry.get(JobGauges.DEAD).gauge().value()).isEqualTo(4.0));
     }
 
     @Test

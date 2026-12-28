@@ -7,10 +7,12 @@ import com.mkalki.cloudtaskapi.queue.QueueService;
 import com.mkalki.cloudtaskapi.worker.WorkerHeartbeats;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
+import jakarta.annotation.PreDestroy;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Optional;
 import java.util.function.ToLongFunction;
 
@@ -22,7 +24,8 @@ import java.util.function.ToLongFunction;
  * every worker would report the same queue depth and a Grafana {@code sum} would multiply it. With several scheduler
  * instances the dashboard uses {@code max}.
  *
- * <p>Each value is cached for {@code cloudtask.metrics.gauge-cache-ttl} (see {@link CachedReading}).
+ * <p>Each value is cached for {@code cloudtask.metrics.gauge-cache-ttl}, and a scrape waits at most
+ * {@code cloudtask.metrics.gauge-read-timeout} for it (see {@link CachedReading}).
  */
 @Component
 @Profile("scheduler")
@@ -44,11 +47,12 @@ public class JobGauges {
             MetricsProperties properties,
             Clock clock
     ) {
-        this.depths = new CachedReading<>("queue depths", queueService::depths, properties.gaugeCacheTtl(), clock);
+        Duration ttl = properties.gaugeCacheTtl();
+        Duration timeout = properties.gaugeReadTimeout();
+        this.depths = new CachedReading<>("queue depths", queueService::depths, ttl, timeout, clock);
         this.dead = new CachedReading<>(
-                "DEAD job count", () -> jobRepository.countByStatus(JobStatus.DEAD), properties.gaugeCacheTtl(), clock);
-        this.workers = new CachedReading<>(
-                "live workers", () -> heartbeats.listLive().size(), properties.gaugeCacheTtl(), clock);
+                "DEAD job count", () -> jobRepository.countByStatus(JobStatus.DEAD), ttl, timeout, clock);
+        this.workers = new CachedReading<>("live workers", () -> heartbeats.listLive().size(), ttl, timeout, clock);
 
         queueDepth(registry, "scheduled", QueueDepths::scheduled);
         queueDepth(registry, "ready", QueueDepths::ready);
@@ -63,6 +67,14 @@ public class JobGauges {
                 .description("Workers whose heartbeat key exists in Redis")
                 .strongReference(true)
                 .register(registry);
+    }
+
+    /** Stops the three reader threads when the application context closes. */
+    @PreDestroy
+    void close() {
+        depths.close();
+        dead.close();
+        workers.close();
     }
 
     private void queueDepth(MeterRegistry registry, String queue, ToLongFunction<QueueDepths> size) {
