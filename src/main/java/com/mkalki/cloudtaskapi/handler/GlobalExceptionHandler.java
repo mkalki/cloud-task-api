@@ -10,6 +10,8 @@ import com.mkalki.cloudtaskapi.job.exception.JobNotCancellableException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotDeadException;
 import com.mkalki.cloudtaskapi.job.exception.JobNotFoundException;
 import com.mkalki.cloudtaskapi.job.exception.PayloadTooLargeException;
+import com.mkalki.cloudtaskapi.schedule.exception.ScheduleLimitExceededException;
+import com.mkalki.cloudtaskapi.schedule.exception.ScheduleNotFoundException;
 import com.mkalki.cloudtaskapi.workflow.exception.WorkflowCycleException;
 import com.mkalki.cloudtaskapi.workflow.exception.WorkflowFinishedException;
 import com.mkalki.cloudtaskapi.workflow.exception.WorkflowNotFoundException;
@@ -182,6 +184,22 @@ public class GlobalExceptionHandler {
             WorkflowFinishedException ex) {
         return ResponseEntity
                 .status(HttpStatus.CONFLICT)
+                .body(ex.getMessage());
+    }
+
+    @ExceptionHandler(ScheduleNotFoundException.class)
+    public ResponseEntity<String> handleScheduleNotFoundException(
+            ScheduleNotFoundException ex) {
+        return ResponseEntity
+                .status(HttpStatus.NOT_FOUND)
+                .body(ex.getMessage());
+    }
+
+    @ExceptionHandler(ScheduleLimitExceededException.class)
+    public ResponseEntity<String> handleScheduleLimitExceededException(
+            ScheduleLimitExceededException ex) {
+        return ResponseEntity
+                .status(HttpStatus.TOO_MANY_REQUESTS)
                 .body(ex.getMessage());
     }
 
