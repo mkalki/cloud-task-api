@@ -1,5 +1,6 @@
 package com.mkalki.cloudtaskapi.scheduler;
 
+import com.mkalki.cloudtaskapi.schedule.ScheduleFirer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -25,10 +26,23 @@ public class SchedulerTriggers {
     private final JobReaper reaper;
     private final QueueReconciler reconciler;
 
-    public SchedulerTriggers(JobPromoter promoter, JobReaper reaper, QueueReconciler reconciler) {
+    private final ScheduleFirer scheduleFirer;
+
+    public SchedulerTriggers(
+            JobPromoter promoter, JobReaper reaper, QueueReconciler reconciler, ScheduleFirer scheduleFirer) {
         this.promoter = promoter;
         this.reaper = reaper;
         this.reconciler = reconciler;
+        this.scheduleFirer = scheduleFirer;
+    }
+
+    @Scheduled(fixedDelayString = "${cloudtask.scheduler.poll-interval:PT1S}")
+    void fireSchedules() {
+        try {
+            scheduleFirer.fireDue();
+        } catch (RuntimeException e) {
+            log.warn("schedule run failed, will retry: {}", e.toString());
+        }
     }
 
     @Scheduled(fixedDelayString = "${cloudtask.scheduler.poll-interval:PT1S}")

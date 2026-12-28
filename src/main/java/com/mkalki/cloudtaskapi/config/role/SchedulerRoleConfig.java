@@ -24,8 +24,8 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 @EnableConfigurationProperties(SchedulerProperties.class)
 public class SchedulerRoleConfig {
 
-    /** One thread per timer in SchedulerTriggers: promote, reap and reconcile never wait for each other. */
-    static final int TIMER_THREADS = 3;
+    /** One thread per timer in SchedulerTriggers: promote, reap, reconcile and schedule fires never wait for each other. */
+    static final int TIMER_THREADS = 4;
 
     @Bean
     ThreadPoolTaskScheduler jobTimerScheduler() {

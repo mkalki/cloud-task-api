@@ -113,10 +113,22 @@ public class JobService {
      * transactionTemplate.execute returns. Only then is the job put in Redis.
      */
     public SubmitResult submit(CreateJobRequest request, String idempotencyKey) {
-        Long userId = currentUserId();
+        return submitAs(currentUserId(), requestContextProvider.isCurrentUserAdmin(), request, idempotencyKey, true);
+    }
+
+    /**
+     * The same path as {@link #submit}, for a caller that is not an HTTP request (the recurring-schedule
+     * firer). The owner is passed in because there is no logged-in user, and no audit row is written because
+     * the audit trail records the request context (user, IP address) that does not exist here.
+     */
+    public SubmitResult submitForOwner(Long ownerId, boolean ownerIsAdmin, CreateJobRequest request, String idempotencyKey) {
+        return submitAs(ownerId, ownerIsAdmin, request, idempotencyKey, false);
+    }
+
+    private SubmitResult submitAs(
+            Long userId, boolean admin, CreateJobRequest request, String idempotencyKey, boolean audit) {
         String key = normalizeKey(idempotencyKey);
-        ValidatedJob validated = validator.validate(
-                request, new SubmitContext(requestContextProvider.isCurrentUserAdmin()));
+        ValidatedJob validated = validator.validate(request, new SubmitContext(admin));
 
         if (key != null) {
             Optional<Job> existing = jobRepository.findByOwnerIdAndIdempotencyKey(userId, key);
@@ -126,7 +138,7 @@ public class JobService {
         }
 
         try {
-            SubmitResult result = transactionTemplate.execute(status -> create(userId, key, validated));
+            SubmitResult result = transactionTemplate.execute(status -> create(userId, key, validated, audit));
             if (result.created()) {
                 enqueueQuietly(result.job());
                 eventPublisher.publish(result.job().id(), JobStatus.PENDING);
@@ -233,7 +245,7 @@ public class JobService {
         }
     }
 
-    private SubmitResult create(Long userId, String key, ValidatedJob validated) {
+    private SubmitResult create(Long userId, String key, ValidatedJob validated, boolean audit) {
         // Held until this transaction commits, so the count below and the insert are not
         // interleaved with another submit from the same user.
         activeJobLock.lockFor(userId);
@@ -261,10 +273,12 @@ public class JobService {
 
         // audit_logs.resource_id is a BIGINT and job ids are UUIDs, so the id goes in "changes".
         // The payload is never audited or logged: it may contain personal data.
-        ObjectNode changes = objectMapper.createObjectNode();
-        changes.put("jobId", saved.getId().toString());
-        changes.put("type", saved.getType());
-        auditService.log(AuditAction.JOB_SUBMITTED, AuditResourceType.JOB, null, changes);
+        if (audit) {
+            ObjectNode changes = objectMapper.createObjectNode();
+            changes.put("jobId", saved.getId().toString());
+            changes.put("type", saved.getType());
+            auditService.log(AuditAction.JOB_SUBMITTED, AuditResourceType.JOB, null, changes);
+        }
 
         log.info("job submitted jobId={} type={} attempt={}",
                 saved.getId(), saved.getType(), saved.getAttempt());
