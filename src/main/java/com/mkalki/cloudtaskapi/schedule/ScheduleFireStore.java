@@ -38,7 +38,9 @@ public class ScheduleFireStore {
     }
 
     public void attachJob(UUID scheduleId, Instant fireTime, UUID jobId) {
-        jdbc.update("update schedule_fires set job_id = ? where schedule_id = ? and fire_time = ?",
+        // Clears skipped_reason: a slow submit can finish just after a poll gave the fire up. The job exists, so the
+        // fire is not skipped.
+        jdbc.update("update schedule_fires set job_id = ?, skipped_reason = null where schedule_id = ? and fire_time = ?",
                 jobId, scheduleId, Timestamp.from(fireTime));
     }
 
@@ -46,6 +48,22 @@ public class ScheduleFireStore {
         String shortReason = reason.length() > 200 ? reason.substring(0, 200) : reason;
         jdbc.update("update schedule_fires set skipped_reason = ? where schedule_id = ? and fire_time = ? and job_id is null",
                 shortReason, scheduleId, Timestamp.from(fireTime));
+    }
+
+    /**
+     * Gives up on fires claimed before {@code before} that still have no job: they get {@code skipped_reason}, so they
+     * leave the open set (and the partial index) instead of staying there for ever. Served by idx_schedule_fires_orphans.
+     *
+     * @return how many fires were given up
+     */
+    public int abandonOpenBefore(Instant before, String reason) {
+        return jdbc.update("""
+                update schedule_fires
+                   set skipped_reason = ?
+                 where job_id is null
+                   and skipped_reason is null
+                   and created_at < ?
+                """, reason, Timestamp.from(before));
     }
 
     /** Fires claimed between {@code from} and {@code to} whose job was never created. */

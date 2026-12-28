@@ -1,6 +1,7 @@
 package com.mkalki.cloudtaskapi.scheduler;
 
 import com.mkalki.cloudtaskapi.config.IntegrationTestConfig;
+import com.mkalki.cloudtaskapi.schedule.ScheduleFirer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -27,10 +28,11 @@ import static org.mockito.Mockito.spy;
 
 /**
  * With the default api,scheduler roles the WebSocket broker brings its own TaskScheduler. The job timers must not run
- * on it, and a slow timer must not hold up the others: the reconciler is made to hang to prove the second point.
+ * on it, and a slow timer must not hold up the others: the reconciler and the schedule firer are both made to hang,
+ * and the promoter must keep running. That only works if the pool has a thread for each of the four timers.
  *
- * <p>The promoter and reconciler are wrapped in spies before the timers start (a BeanPostProcessor), because stubbing
- * a spy while other threads already call it is not safe in Mockito.
+ * <p>The beans are wrapped in spies before the timers start (a BeanPostProcessor), because stubbing a spy while other
+ * threads already call it is not safe in Mockito.
  */
 @SpringBootTest
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
@@ -42,9 +44,11 @@ import static org.mockito.Mockito.spy;
 class SchedulerTimerPoolIntegrationTest extends IntegrationTestConfig {
 
     private static final Set<String> PROMOTER_THREADS = ConcurrentHashMap.newKeySet();
+    private static final Set<String> FIRER_THREADS = ConcurrentHashMap.newKeySet();
     private static final AtomicInteger HANGING_RECONCILES = new AtomicInteger();
-    private static final AtomicInteger PROMOTES_WHILE_RECONCILE_HANGS = new AtomicInteger();
-    private static final CountDownLatch RELEASE_RECONCILER = new CountDownLatch(1);
+    private static final AtomicInteger HANGING_FIRES = new AtomicInteger();
+    private static final AtomicInteger PROMOTES_WHILE_BOTH_HANG = new AtomicInteger();
+    private static final CountDownLatch RELEASE = new CountDownLatch(1);
 
     @TestConfiguration
     static class TimerProbes {
@@ -58,8 +62,8 @@ class SchedulerTimerPoolIntegrationTest extends IntegrationTestConfig {
                         JobPromoter probe = spy(promoter);
                         doAnswer(invocation -> {
                             PROMOTER_THREADS.add(Thread.currentThread().getName());
-                            if (HANGING_RECONCILES.get() > 0) {
-                                PROMOTES_WHILE_RECONCILE_HANGS.incrementAndGet();
+                            if (HANGING_RECONCILES.get() > 0 && HANGING_FIRES.get() > 0) {
+                                PROMOTES_WHILE_BOTH_HANG.incrementAndGet();
                             }
                             return invocation.callRealMethod();
                         }).when(probe).promoteDue();
@@ -71,10 +75,20 @@ class SchedulerTimerPoolIntegrationTest extends IntegrationTestConfig {
                             // Only a timer run hangs; the startup run on the main thread goes through.
                             if (Thread.currentThread().getName().startsWith("job-timer-")) {
                                 HANGING_RECONCILES.incrementAndGet();
-                                RELEASE_RECONCILER.await(30, TimeUnit.SECONDS);
+                                RELEASE.await(30, TimeUnit.SECONDS);
                             }
                             return invocation.callRealMethod();
                         }).when(probe).reconcile();
+                        return probe;
+                    }
+                    if (bean instanceof ScheduleFirer firer) {
+                        ScheduleFirer probe = spy(firer);
+                        doAnswer(invocation -> {
+                            FIRER_THREADS.add(Thread.currentThread().getName());
+                            HANGING_FIRES.incrementAndGet();
+                            RELEASE.await(30, TimeUnit.SECONDS);
+                            return invocation.callRealMethod();
+                        }).when(probe).fireDue();
                         return probe;
                     }
                     return bean;
@@ -92,18 +106,20 @@ class SchedulerTimerPoolIntegrationTest extends IntegrationTestConfig {
     private TaskScheduler brokerScheduler;
 
     @AfterAll
-    static void releaseTheReconciler() {
-        RELEASE_RECONCILER.countDown();
+    static void releaseTheHangingTimers() {
+        RELEASE.countDown();
     }
 
     @Test
-    void theJobTimersRunOnTheirOwnPoolAndASlowTimerDoesNotStarveTheOthers() {
+    void theJobTimersRunOnTheirOwnPoolAndSlowTimersDoNotStarveTheOthers() {
         assertThat(jobTimerScheduler).isNotSameAs(brokerScheduler);
 
-        await().atMost(Duration.ofSeconds(10)).until(() -> HANGING_RECONCILES.get() > 0);
-        await().atMost(Duration.ofSeconds(10)).until(() -> PROMOTES_WHILE_RECONCILE_HANGS.get() >= 5);
+        await().atMost(Duration.ofSeconds(10)).until(() -> HANGING_RECONCILES.get() > 0 && HANGING_FIRES.get() > 0);
+        await().atMost(Duration.ofSeconds(10)).until(() -> PROMOTES_WHILE_BOTH_HANG.get() >= 5);
 
         assertThat(PROMOTER_THREADS).isNotEmpty()
+                .allSatisfy(name -> assertThat(name).startsWith("job-timer-"));
+        assertThat(FIRER_THREADS).isNotEmpty()
                 .allSatisfy(name -> assertThat(name).startsWith("job-timer-"));
     }
 }

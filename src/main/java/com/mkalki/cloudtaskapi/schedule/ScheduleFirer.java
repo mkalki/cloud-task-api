@@ -45,6 +45,8 @@ public class ScheduleFirer {
 
     private static final Logger log = LoggerFactory.getLogger(ScheduleFirer.class);
 
+    static final String ABANDONED_REASON = "job not created within the repair window";
+
     private final ScheduleRepository scheduleRepository;
     private final ScheduleFireStore fireStore;
     private final JobService jobService;
@@ -162,8 +164,16 @@ public class ScheduleFirer {
      * return the first job.
      */
     private void repairOpenFires(Instant now) {
+        Instant windowStart = now.minus(properties.repairWindow());
+        // A fire that could not get its job for the whole window (the database kept failing the submit) is recorded
+        // as skipped. Without this it would stay open, unseen, for ever.
+        int abandoned = fireStore.abandonOpenBefore(windowStart, ABANDONED_REASON);
+        if (abandoned > 0) {
+            log.warn("schedule fires given up count={} reason={}", abandoned, ABANDONED_REASON);
+        }
+
         List<ScheduleFireStore.OpenFire> open = fireStore.findOpen(
-                now.minus(properties.repairWindow()), now.minus(properties.repairAfter()), properties.batchSize());
+                windowStart, now.minus(properties.repairAfter()), properties.batchSize());
         for (ScheduleFireStore.OpenFire fire : open) {
             try {
                 scheduleRepository.findById(fire.scheduleId())

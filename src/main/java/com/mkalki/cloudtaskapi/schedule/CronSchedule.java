@@ -4,17 +4,35 @@ import com.mkalki.cloudtaskapi.job.exception.InvalidJobRequestException;
 import org.springframework.scheduling.support.CronExpression;
 
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 
 /**
- * A cron expression read in one time zone. Spring's {@link CronExpression} does the arithmetic on
- * {@link ZonedDateTime}, so daylight saving changes are handled by the JDK time-zone rules.
+ * A cron expression read in one time zone.
+ *
+ * <p>The cron is matched against the wall-clock time ({@link LocalDateTime}) of the zone, and the JDK then turns that
+ * wall-clock time into an instant. This gives one simple rule for daylight saving: <b>every matching wall-clock time
+ * fires once</b>.
+ * <ul>
+ *   <li>Spring forward (the clocks jump 02:00 to 03:00): 02:30 does not exist that day. The JDK moves it forward by
+ *       the length of the gap, so the fire happens at 03:30 that day. Spring's own ZonedDateTime arithmetic would skip
+ *       the day instead.</li>
+ *   <li>Fall back (03:00 goes back to 02:00): 02:30 happens twice. It fires at the first one only. The next search
+ *       starts from 02:30 wall-clock time, so the second 02:30 is not a new match. Spring's ZonedDateTime arithmetic
+ *       would fire a daily job twice, one hour apart.</li>
+ * </ul>
  *
  * <p>The format is Spring's: six fields, {@code second minute hour day-of-month month day-of-week},
  * for example {@code 0 0 9 * * MON-FRI}.
  */
 public final class CronSchedule {
+
+    /**
+     * How many wall-clock matches {@link #nextAfter} tries before it gives up. Only a match that maps to an instant at
+     * or before the reference instant is retried (inside an overlap), so two or three tries are always enough.
+     */
+    private static final int MAX_TRIES = 4;
 
     private final CronExpression expression;
     private final ZoneId zone;
@@ -34,8 +52,26 @@ public final class CronSchedule {
      * (for example February 30th).
      */
     public Instant nextAfter(Instant instant) {
-        ZonedDateTime next = expression.next(ZonedDateTime.ofInstant(instant, zone));
-        return next == null ? null : next.toInstant();
+        LocalDateTime wallClock = LocalDateTime.ofInstant(instant, zone);
+        for (int i = 0; i < MAX_TRIES; i++) {
+            LocalDateTime match = expression.next(wallClock);
+            if (match == null) {
+                return null;
+            }
+            // In a gap the JDK moves the time forward by the gap length; in an overlap it picks the earlier offset.
+            ZonedDateTime fire = ZonedDateTime.ofLocal(match, zone, null);
+            if (fire.toInstant().isAfter(instant)) {
+                return fire.toInstant();
+            }
+            // The reference instant is in the second half of an overlap (a schedule created there, for example),
+            // and the first occurrence of this wall-clock time is already in the past. The second one is not.
+            ZonedDateTime later = fire.withLaterOffsetAtOverlap();
+            if (later.toInstant().isAfter(instant)) {
+                return later.toInstant();
+            }
+            wallClock = match;
+        }
+        return null;
     }
 
     private static CronExpression parseCron(String cron) {

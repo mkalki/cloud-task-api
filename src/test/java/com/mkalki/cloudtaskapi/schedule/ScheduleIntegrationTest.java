@@ -43,7 +43,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest
 @AutoConfigureMockMvc
 @Import(ScheduleIntegrationTest.ScheduleClockConfig.class)
-@TestPropertySource(properties = "cloudtask.schedules.max-per-user=3")
+@TestPropertySource(properties = {
+        "cloudtask.schedules.max-per-user=3",
+        // Above the 15 jobs of the multi-instance test, low enough to reach in the active-limit test.
+        "cloudtask.jobs.max-active-per-user=20"
+})
 class ScheduleIntegrationTest extends JobApiTestSupport {
 
     @TestConfiguration
@@ -311,6 +315,127 @@ class ScheduleIntegrationTest extends JobApiTestSupport {
         assertThat(firer.fireDue()).isEmpty();
         assertThat(jobCountFor(token)).isEqualTo(1);
         assertThat(fireCount()).as("the fire records go with the schedule").isZero();
+    }
+
+    // ---------- F9 audit ----------
+
+    @Test
+    void concurrentCreatesFromOneUserNeverPassTheScheduleCap() throws Exception {
+        // Not more than the test Hikari pool (5): each waiting create holds a connection while it waits for the row lock.
+        int attempts = 5;
+        ExecutorService pool = Executors.newFixedThreadPool(attempts);
+        CountDownLatch go = new CountDownLatch(1);
+        List<Future<Integer>> statuses = new ArrayList<>();
+        for (int i = 0; i < attempts; i++) {
+            statuses.add(pool.submit(() -> {
+                go.await();
+                return createSchedule(token, scheduleBody("demo.work", "0 0 9 * * *", "UTC"))
+                        .andReturn().getResponse().getStatus();
+            }));
+        }
+        go.countDown();
+        List<Integer> codes = new ArrayList<>();
+        for (Future<Integer> status : statuses) {
+            codes.add(status.get());
+        }
+        pool.shutdown();
+
+        assertThat(codes).filteredOn(code -> code == 201).hasSize(3);
+        assertThat(codes).filteredOn(code -> code == 429).hasSize(attempts - 3);
+        assertThat(scheduleCount()).isEqualTo(3);
+    }
+
+    @Test
+    void aDailyTimeThatHappensTwiceOnTheFallBackNightFiresOnce() throws Exception {
+        // Berlin goes back from 03:00 CEST to 02:00 CET on 2025-10-26, so 02:30 happens at 00:30Z and at 01:30Z.
+        clock.set(Instant.parse("2025-10-25T12:00:00Z"));
+        UUID scheduleId = UUID.fromString(JsonPath.read(
+                createSchedule(token, scheduleBody("demo.work", "0 30 2 * * *", "Europe/Berlin"))
+                        .andExpect(status().isCreated())
+                        .andReturn().getResponse().getContentAsString(), "$.id"));
+        assertThat(nextFireAt(scheduleId)).isEqualTo(Instant.parse("2025-10-26T00:30:00Z"));
+
+        clock.set(Instant.parse("2025-10-26T00:30:00Z"));
+        assertThat(firer.fireDue()).hasSize(1);
+        clock.set(Instant.parse("2025-10-26T01:30:00Z"));
+        assertThat(firer.fireDue()).as("the second 02:30 is not a new fire").isEmpty();
+
+        assertThat(jobCountFor(token)).isEqualTo(1);
+        assertThat(nextFireAt(scheduleId)).isEqualTo(Instant.parse("2025-10-27T01:30:00Z"));
+    }
+
+    @Test
+    void aDailyTimeInsideTheSpringForwardGapFiresOnceThatDayAfterTheGap() throws Exception {
+        // 02:30 does not exist in Berlin on 2025-03-30 (02:00 CET jumps to 03:00 CEST). It fires at 03:30 CEST.
+        clock.set(Instant.parse("2025-03-29T12:00:00Z"));
+        UUID scheduleId = UUID.fromString(JsonPath.read(
+                createSchedule(token, scheduleBody("demo.work", "0 30 2 * * *", "Europe/Berlin"))
+                        .andExpect(status().isCreated())
+                        .andReturn().getResponse().getContentAsString(), "$.id"));
+
+        assertThat(nextFireAt(scheduleId)).isEqualTo(Instant.parse("2025-03-30T01:30:00Z"));
+        clock.set(Instant.parse("2025-03-30T01:30:00Z"));
+        assertThat(firer.fireDue()).hasSize(1);
+        assertThat(nextFireAt(scheduleId)).isEqualTo(Instant.parse("2025-03-31T00:30:00Z"));
+    }
+
+    @Test
+    void aFireAtTheActiveJobLimitIsRecordedAsSkippedAndNotRetried() throws Exception {
+        UUID scheduleId = UUID.fromString(createOk(token, EVERY_MINUTE));
+        for (int i = 0; i < 20; i++) {
+            submitOk(token, DEMO_JOB);
+        }
+
+        clock.advance(Duration.ofMinutes(1));
+        assertThat(firer.fireDue()).isEmpty();
+        assertThat(jdbc.queryForObject("select skipped_reason from schedule_fires", String.class))
+                .contains("Active job limit");
+
+        clock.advance(Duration.ofSeconds(31));
+        firer.fireDue();
+        assertThat(jobCountFor(token)).as("no retry loop for a skipped fire").isEqualTo(20);
+        assertThat(fireCount()).isEqualTo(1);
+        assertThat(nextFireAt(scheduleId)).as("the schedule keeps going").isEqualTo(Instant.parse("2025-06-10T12:02:00Z"));
+    }
+
+    @Test
+    void aGlobalCleanupScheduleNeedsAdminAtCreateTimeAndAgainAtFireTime() throws Exception {
+        String globalCleanup = """
+                {"type": "maintenance.cleanup", "payload": {"scope": "GLOBAL"}, "cron": "%s", "timezone": "UTC"}
+                """.formatted(EVERY_MINUTE);
+        createSchedule(token, globalCleanup).andExpect(status().isForbidden());
+
+        jdbc.update("update users set role = 'ADMIN' where id = ?", userIdOf(token));
+        createSchedule(token, globalCleanup).andExpect(status().isCreated());
+
+        jdbc.update("update users set role = 'USER' where id = ?", userIdOf(token));
+        clock.advance(Duration.ofMinutes(1));
+
+        assertThat(firer.fireDue()).isEmpty();
+        assertThat(jobCountFor(token)).isZero();
+        assertThat(jdbc.queryForObject("select skipped_reason from schedule_fires", String.class))
+                .contains("requires the ADMIN role");
+    }
+
+    @Test
+    void aFireWhoseJobIsStillMissingAfterTheRepairWindowIsGivenUpNotLeftOpen() throws Exception {
+        // Daily, so the poll below has no new fire of its own to create.
+        UUID scheduleId = UUID.fromString(createOk(token, "0 1 12 * * *"));
+        Instant fire = Instant.parse("2025-06-10T12:01:00Z");
+        clock.set(fire);
+        new ScheduleFireStore(jdbc).claim(scheduleId, fire, clock.instant());
+        jdbc.update("update recurring_schedules set next_fire_at = ?, last_fire_at = ? where id = ?",
+                Timestamp.from(fire.plus(Duration.ofDays(1))), Timestamp.from(fire), scheduleId);
+
+        clock.advance(Duration.ofMinutes(10).plusSeconds(1));
+        firer.fireDue();
+
+        assertThat(jobCountFor(token)).isZero();
+        assertThat(jdbc.queryForObject("select skipped_reason from schedule_fires", String.class))
+                .isEqualTo(ScheduleFirer.ABANDONED_REASON);
+        assertThat(jdbc.queryForObject(
+                "select count(*) from schedule_fires where job_id is null and skipped_reason is null", Long.class))
+                .isZero();
     }
 
     // ---------- helpers ----------
