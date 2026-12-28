@@ -3,6 +3,7 @@ package com.mkalki.cloudtaskapi.scheduler;
 import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobStateMachine;
 import com.mkalki.cloudtaskapi.job.JobStatus;
+import com.mkalki.cloudtaskapi.job.QueueEntry;
 import com.mkalki.cloudtaskapi.queue.QueueService;
 import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import org.junit.jupiter.api.Test;
@@ -17,6 +18,8 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -88,6 +91,35 @@ class JobPromoterTest {
         promoter.promoteDue();
 
         verify(queue).remove(id);
+    }
+
+    @Test
+    void everyJobThisRunQueuedIsOfferedToReadyAgainAfterTheBatch() {
+        UUID queued = UUID.randomUUID();
+        UUID cancelled = UUID.randomUUID();
+        when(queue.promoteDue(NOW.toEpochMilli(), 100)).thenReturn(List.of(queued, cancelled));
+        when(stateMachine.transitionIf(queued, JobStatus.PENDING, JobStatus.QUEUED, NOW)).thenReturn(true);
+        when(stateMachine.transitionIf(cancelled, JobStatus.PENDING, JobStatus.QUEUED, NOW)).thenReturn(false);
+        when(repository.findStatusById(cancelled)).thenReturn(Optional.of(JobStatus.CANCELLED));
+        QueueEntry entry = mock(QueueEntry.class);
+        when(entry.getId()).thenReturn(queued);
+        when(entry.getPriority()).thenReturn(7);
+        when(entry.getRunAt()).thenReturn(NOW.minusSeconds(5));
+        when(repository.findByIdInAndStatus(List.of(queued), JobStatus.QUEUED)).thenReturn(List.of(entry));
+
+        assertThat(promoter.promoteDue()).containsExactly(queued);
+
+        verify(queue).enqueueReady(queued, 7, NOW.minusSeconds(5).toEpochMilli());
+        verify(queue, never()).enqueueReady(eq(cancelled), anyInt(), anyLong());
+    }
+
+    @Test
+    void aRunThatQueuedNothingDoesNotReadTheJobsAgain() {
+        when(queue.promoteDue(NOW.toEpochMilli(), 100)).thenReturn(List.of());
+
+        assertThat(promoter.promoteDue()).isEmpty();
+
+        verify(repository, never()).findByIdInAndStatus(any(), any());
     }
 
     @Test

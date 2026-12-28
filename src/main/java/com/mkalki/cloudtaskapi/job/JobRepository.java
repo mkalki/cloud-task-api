@@ -32,6 +32,9 @@ public interface JobRepository extends JpaRepository<Job, UUID>, JpaSpecificatio
      */
     List<QueueEntry> findByStatusAndIdGreaterThanOrderByIdAsc(JobStatus status, UUID afterId, Limit limit);
 
+    /** The promoter's jobs that are still in {@code status}, with what jobs:ready needs. Never reads the payload. */
+    List<QueueEntry> findByIdInAndStatus(Collection<UUID> ids, JobStatus status);
+
     /**
      * Jobs that count toward the per-user cap ({@link JobStatus#activeStatuses()}).
      * The statuses are literals, not parameters, so PostgreSQL can use the partial index

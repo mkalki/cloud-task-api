@@ -4,6 +4,7 @@ import com.mkalki.cloudtaskapi.job.JobMdc;
 import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobStateMachine;
 import com.mkalki.cloudtaskapi.job.JobStatus;
+import com.mkalki.cloudtaskapi.job.QueueEntry;
 import com.mkalki.cloudtaskapi.queue.QueueService;
 import com.mkalki.cloudtaskapi.realtime.JobEventPublisher;
 import org.slf4j.Logger;
@@ -24,6 +25,13 @@ import java.util.UUID;
  * If the process dies between the two steps, a job sits in Redis ready while PostgreSQL still
  * says PENDING. Nothing is lost: the reconciler puts it back in scheduled, the next run moves
  * it again (ZADD NX leaves the ready entry alone) and the DB update then succeeds.
+ *
+ * A worker can claim a job from ready before its row is QUEUED (the SQL step runs one job at a
+ * time, after the whole batch is in ready). Its claim then finds a PENDING row and drops the job
+ * from Redis. So after the batch every job this run made QUEUED is put in ready again; that call
+ * does nothing for a job that is still in ready or that a worker holds. Found by the F8 load test,
+ * where up to 13% of the jobs waited for the reconciler (up to 60 s) instead. A worker that drops its
+ * claim only after this check (it would have to stall for the rest of the batch) still waits for the reconciler.
  */
 @Service
 @Profile("scheduler")
@@ -73,7 +81,29 @@ public class JobPromoter {
                 log.warn("could not mark jobId={} QUEUED, leaving it to the reconciler: {}", id, e.toString());
             }
         }
+        restoreDroppedClaims(queued);
         return queued;
+    }
+
+    /**
+     * Puts back in ready the jobs of this run that a worker claimed too early and dropped (see the class comment).
+     * enqueue_ready.lua adds a job only if it is neither in ready nor in processing, so the jobs that are fine
+     * are left alone. Rows that are no longer QUEUED (already claimed, or cancelled) are skipped.
+     */
+    private void restoreDroppedClaims(List<UUID> queued) {
+        if (queued.isEmpty()) {
+            return;
+        }
+        try {
+            for (QueueEntry entry : jobRepository.findByIdInAndStatus(queued, JobStatus.QUEUED)) {
+                if (queueService.enqueueReady(entry.getId(), entry.getPriority(), entry.getRunAt().toEpochMilli())) {
+                    log.info("job put back in ready after a dropped claim jobId={}", entry.getId());
+                }
+            }
+        } catch (RuntimeException e) {
+            // Best effort. A QUEUED job that is in no Redis queue is restored by the reconciler.
+            log.warn("could not re-check the promoted jobs, leaving them to the reconciler: {}", e.toString());
+        }
     }
 
     /**
