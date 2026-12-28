@@ -1,5 +1,6 @@
 package com.mkalki.cloudtaskapi.scheduler;
 
+import com.mkalki.cloudtaskapi.job.JobMdc;
 import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobStateMachine;
 import com.mkalki.cloudtaskapi.job.JobStatus;
@@ -59,7 +60,7 @@ public class JobPromoter {
 
         List<UUID> queued = new ArrayList<>();
         for (UUID id : promoted) {
-            try {
+            try (JobMdc ignored = JobMdc.put(id, null, null)) {
                 if (stateMachine.transitionIf(id, JobStatus.PENDING, JobStatus.QUEUED, clock.instant())) {
                     queued.add(id);
                     log.info("job queued jobId={}", id);

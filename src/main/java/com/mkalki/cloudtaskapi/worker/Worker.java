@@ -2,10 +2,12 @@ package com.mkalki.cloudtaskapi.worker;
 
 import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobFailureService;
+import com.mkalki.cloudtaskapi.job.JobMdc;
 import com.mkalki.cloudtaskapi.job.handler.JobHandlerRegistry;
 import com.mkalki.cloudtaskapi.queue.QueueService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.context.SmartLifecycle;
 
 import java.time.Clock;
@@ -176,6 +178,8 @@ public class Worker implements SmartLifecycle {
     }
 
     private void pollLoop() {
+        // This thread only ever works for this worker, so the key stays for the thread's whole life.
+        MDC.put(JobMdc.WORKER_ID, workerId);
         long pauseMs = properties.pollMinMs();
         while (running.get()) {
             try {
@@ -194,7 +198,9 @@ public class Worker implements SmartLifecycle {
                 if (id.isEmpty()) {
                     idle = true;
                 } else {
-                    handedOver = runClaimed(id.get());
+                    try (JobMdc ignored = JobMdc.put(id.get(), null, null)) {
+                        handedOver = runClaimed(id.get());
+                    }
                 }
             } catch (RuntimeException e) {
                 log.warn("poll failed, backing off workerId={}: {}", workerId, e.toString());
@@ -240,8 +246,10 @@ public class Worker implements SmartLifecycle {
         }
 
         ClaimedJob job = claimed.get();
-        log.info("job claimed jobId={} type={} attempt={} workerId={}",
-                job.id(), job.type(), job.attempt(), workerId);
+        try (JobMdc ignored = JobMdc.put(null, job.attempt(), null)) {
+            log.info("job claimed jobId={} type={} attempt={} workerId={}",
+                    job.id(), job.type(), job.attempt(), workerId);
+        }
         try {
             jobPool.execute(() -> runJob(job));
         } catch (RejectedExecutionException e) {
@@ -253,7 +261,7 @@ public class Worker implements SmartLifecycle {
     }
 
     private void runJob(ClaimedJob job) {
-        try {
+        try (JobMdc ignored = JobMdc.put(job.id(), job.attempt(), workerId)) {
             runner.run(job);
         } catch (RuntimeException e) {
             log.error("job run failed unexpectedly jobId={} type={} attempt={} workerId={}: {}",
@@ -264,7 +272,7 @@ public class Worker implements SmartLifecycle {
     }
 
     private void publishHeartbeat() {
-        try {
+        try (JobMdc ignored = JobMdc.forWorker(workerId)) {
             heartbeats.publish(
                     new WorkerStatus(workerId, startedAt, activeJobs(), properties.concurrency(), clock.instant()),
                     properties.heartbeatTtl());

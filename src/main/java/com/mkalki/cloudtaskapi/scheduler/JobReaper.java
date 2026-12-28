@@ -2,6 +2,7 @@ package com.mkalki.cloudtaskapi.scheduler;
 
 import com.mkalki.cloudtaskapi.job.Job;
 import com.mkalki.cloudtaskapi.job.JobFailureService;
+import com.mkalki.cloudtaskapi.job.JobMdc;
 import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobStatus;
 import com.mkalki.cloudtaskapi.queue.QueueService;
@@ -69,7 +70,7 @@ public class JobReaper {
         int putBack = 0;
         int removed = 0;
         for (UUID id : queueService.expiredProcessing(clock.millis(), properties.reapBatchSize())) {
-            try {
+            try (JobMdc ignored = JobMdc.put(id, null, null)) {
                 switch (handleEntry(id)) {
                     case PUT_BACK -> putBack++;
                     case REMOVED -> removed++;
@@ -149,7 +150,8 @@ public class JobReaper {
     }
 
     private boolean recover(Job job) {
-        try {
+        // The worker id of the run that is being taken over, not of this scheduler.
+        try (JobMdc ignored = JobMdc.put(job.getId(), job.getAttempt(), job.getLockedBy())) {
             return failureService.recoverLostJob(job);
         } catch (RuntimeException e) {
             log.warn("reaper could not recover jobId={}, the next run tries again: {}", job.getId(), e.toString());

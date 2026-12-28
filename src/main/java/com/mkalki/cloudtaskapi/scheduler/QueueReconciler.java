@@ -1,5 +1,6 @@
 package com.mkalki.cloudtaskapi.scheduler;
 
+import com.mkalki.cloudtaskapi.job.JobMdc;
 import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobStatus;
 import com.mkalki.cloudtaskapi.job.QueueEntry;
@@ -128,19 +129,29 @@ public class QueueReconciler {
         do {
             ids = jobRepository.findBlockedReadyIds(cursor, properties.reconcileBatchSize());
             for (UUID id : ids) {
-                Instant now = clock.instant();
-                // One short transaction per job: workflow lock first, then the job row (WorkflowProgress.lock).
-                Optional<ReadyJob> ready = transactionTemplate.execute(
-                        tx -> workflowProgress.releaseIfNoParentsLeft(id, now));
-                if (ready != null && ready.isPresent()) {
-                    queueService.enqueueScheduled(id, ready.get().priority(), ready.get().runAt().toEpochMilli());
-                    released++;
-                    log.warn("released BLOCKED job with no parents left jobId={}", id);
+                try (JobMdc ignored = JobMdc.put(id, null, null)) {
+                    if (releaseOne(id)) {
+                        released++;
+                    }
                 }
             }
             cursor = ids.isEmpty() ? cursor : ids.get(ids.size() - 1);
         } while (ids.size() == properties.reconcileBatchSize());
         return released;
+    }
+
+    /** @return true if the job was moved to PENDING */
+    private boolean releaseOne(UUID id) {
+        Instant now = clock.instant();
+        // One short transaction per job: workflow lock first, then the job row (WorkflowProgress.lock).
+        Optional<ReadyJob> ready = transactionTemplate.execute(
+                tx -> workflowProgress.releaseIfNoParentsLeft(id, now));
+        if (ready == null || ready.isEmpty()) {
+            return false;
+        }
+        queueService.enqueueScheduled(id, ready.get().priority(), ready.get().runAt().toEpochMilli());
+        log.warn("released BLOCKED job with no parents left jobId={}", id);
+        return true;
     }
 
     private List<QueueEntry> nextPage(JobStatus status, UUID cursor) {

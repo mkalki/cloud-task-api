@@ -4,6 +4,7 @@ import com.mkalki.cloudtaskapi.job.FailedRun;
 import com.mkalki.cloudtaskapi.job.FailureResult;
 import com.mkalki.cloudtaskapi.job.JobAttemptOutcome;
 import com.mkalki.cloudtaskapi.job.JobFailureService;
+import com.mkalki.cloudtaskapi.job.JobMdc;
 import com.mkalki.cloudtaskapi.job.JobRepository;
 import com.mkalki.cloudtaskapi.job.JobStatus;
 import com.mkalki.cloudtaskapi.job.handler.JobContext;
@@ -78,7 +79,8 @@ class JobAttemptRunner {
     }
 
     void run(ClaimedJob job) {
-        log.info("job running jobId={} type={} attempt={} workerId={}",
+        // DEBUG: the RUNNING transition already has its INFO line ("job claimed" in Worker).
+        log.debug("job running jobId={} type={} attempt={} workerId={}",
                 job.id(), job.type(), job.attempt(), workerId);
 
         JobHandler handler = registry.find(job.type()).orElse(null);
@@ -94,14 +96,20 @@ class JobAttemptRunner {
         JobContext context = new JobContext(
                 job.id(), job.ownerId(), job.type(), job.attempt(), job.payload(), cancelled::get);
 
+        // The handler and the lease renewal run on other threads; the MDC is per thread, so each opens its own block.
         Future<?> future = handlerPool.submit(() -> {
-            handler.handle(context);
+            try (JobMdc ignored = JobMdc.put(job.id(), job.attempt(), workerId)) {
+                handler.handle(context);
+            }
             return null;
         });
 
         long interval = properties.renewIntervalMs();
-        ScheduledFuture<?> renewal = leaseTimer.scheduleWithFixedDelay(
-                () -> renewLease(job, future, leaseLost, cancelled), interval, interval, TimeUnit.MILLISECONDS);
+        ScheduledFuture<?> renewal = leaseTimer.scheduleWithFixedDelay(() -> {
+            try (JobMdc ignored = JobMdc.put(job.id(), job.attempt(), workerId)) {
+                renewLease(job, future, leaseLost, cancelled);
+            }
+        }, interval, interval, TimeUnit.MILLISECONDS);
 
         Result result;
         try {
