@@ -11,7 +11,7 @@ One image runs in three roles, chosen with Spring profiles. Compose starts `app`
 | Role | What it does |
 |---|---|
 | `api` | REST API: auth, tasks, jobs, workflows, admin endpoints |
-| `scheduler` | Moves due jobs to the Redis ready queue, rebuilds Redis from PostgreSQL, reaps jobs of lost workers |
+| `scheduler` | Moves due jobs to the Redis ready queue, rebuilds Redis from PostgreSQL, reaps jobs of lost workers, fires recurring schedules |
 | `worker` | Claims jobs from Redis, runs their handler, writes the result. Scales with `--scale worker=N` |
 
 PostgreSQL is the source of truth. Redis holds queues that the reconciler can rebuild at any time, so a Redis wipe loses no jobs (ADR 002).
@@ -129,7 +129,32 @@ flowchart LR
 | `send-buffer-bytes` | `262144` | Buffered bytes per slow client before its socket is closed |
 | `send-time-limit` | `10s` | Longest single send to one client |
 
-The `@Scheduled` timers (promote, reap, reconcile) run on their own 3-thread pool (`jobTimerScheduler`), apart from the WebSocket broker's scheduler, so neither can hold up the other.
+### Recurring jobs (cron)
+
+`POST /api/v1/schedules` stores a job template (`type`, `payload`, `priority`) with a cron expression and an IANA time zone. Each time the cron fires, the scheduler role submits a normal job for the schedule's owner. `GET /api/v1/schedules` lists your schedules and `DELETE /api/v1/schedules/{id}` removes one (jobs it already created keep running).
+
+```bash
+curl -X POST http://localhost:8080/api/v1/schedules -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"type":"demo.work","payload":{"durationMs":500},"cron":"0 0 9 * * MON-FRI","timezone":"Europe/Berlin"}'
+```
+
+- **Cron format.** Spring's `CronExpression`: six fields, `second minute hour day-of-month month day-of-week`. A five-field cron is rejected with `400`. The time zone must be an IANA region id (`Europe/Berlin`, `UTC`), default `UTC`; an offset such as `+02:00` is rejected. The type and payload are checked at create time with the same rules as `POST /jobs`.
+- **Limits.** At most 20 schedules per user (`429`), and a schedule may not fire more often than once a minute (`400`).
+- **No leader.** Every scheduler instance polls the due schedules. For one fire, one transaction inserts `schedule_fires (schedule_id, fire_time)` (unique) and moves `next_fire_at` forward. Only the instance whose insert succeeds submits the job, so two schedulers produce one job per fire time (ADR 012).
+- **Missed runs.** After downtime only the latest missed fire time creates a job, and the next fire is the first one after now. One day of downtime on an every-minute schedule gives one job, not 1440.
+- **Daylight saving.** The cron is read in the schedule's time zone, so "09:00 Europe/Berlin" is 08:00Z before the spring change and 07:00Z after it.
+- **Crash between claim and job.** A fire row with no job is completed by a later poll (after 30 s). The job's Idempotency-Key is `schedule:<scheduleId>:<fireTimeMillis>`, so it is never created twice.
+- **Scheduled jobs are not audited** (there is no request, user or IP address to record). Creating and deleting a schedule is audited. If a fire cannot create its job (the owner is at the active-job limit, or the type was removed), the fire is recorded with `skipped_reason` and logged.
+
+| Setting (`cloudtask.schedules.*`) | Default | Meaning |
+|---|---|---|
+| `max-per-user` | `20` | Most schedules per user |
+| `min-interval` | `PT1M` | Shortest allowed gap between fires |
+| `batch-size` | `100` | Due schedules handled per poll |
+| `repair-after` | `PT30S` | Age of a fire without a job before a poll creates the job |
+| `repair-window` | `PT10M` | How long a poll keeps trying to create that job |
+
+The `@Scheduled` timers (promote, reap, reconcile, schedule fires) run on their own 4-thread pool (`jobTimerScheduler`), apart from the WebSocket broker's scheduler, so neither can hold up the other.
 
 Design decisions are recorded in [`docs/adr/`](docs/adr/).
 
@@ -138,7 +163,7 @@ Design decisions are recorded in [`docs/adr/`](docs/adr/).
 ## Tech Stack
 
 - **Core Backend:** Java 21, Spring Boot 3.5, Spring Web, Spring Data JPA / Hibernate, Jakarta Validation, springdoc OpenAPI
-- **Database & Migrations:** PostgreSQL 18, Flyway (migrations `V2` to `V14` and a `B1` baseline), Redis 7 (job queues, Lua scripts, worker heartbeats)
+- **Database & Migrations:** PostgreSQL 18, Flyway (migrations `V2` to `V15` and a `B1` baseline), Redis 7 (job queues, Lua scripts, worker heartbeats)
 - **Security & Resilience:** Spring Security, JWT (jjwt) access tokens, hashed rotating refresh tokens, BCrypt, role-based access (`USER`, `ADMIN`), Bucket4j rate limiting, request-size limits, SSRF-safe webhook client (Apache HttpClient 5)
 - **Containerization & Cloud:** Docker (multi-stage build), Docker Compose, AWS EC2
 - **CI/CD:** GitHub Actions (CI build and test, CD deploy over SSH)
@@ -153,6 +178,7 @@ Design decisions are recorded in [`docs/adr/`](docs/adr/).
 - **Task management:** Create, read, update and soft-delete tasks, with pagination, sorting, filters (status, priority, title, due date range) and keyword search.
 - **Background jobs:** Submit jobs with priority, delay or `runAt`, retry limit, timeout and an optional `Idempotency-Key`. Each user is limited to 1000 active jobs.
 - **Workflows:** Submit up to 100 jobs with dependencies. They run in dependency order with parallel branches; a dead job fails its descendants, and an admin retry re-opens them.
+- **Recurring jobs:** Cron schedules with an IANA time zone. Several scheduler instances create exactly one job per fire time, and downtime produces one catch-up job instead of a flood.
 - **Live dashboard:** `dashboard.html` shows your jobs changing status in real time over STOMP/WebSocket, fed through Redis Pub/Sub from every role. Each user receives only their own events; admins also see dead jobs, queue depths and workers.
 - **Reliable execution:** Priority and delayed queues, leases with fencing, retries with full-jitter backoff, a dead-letter queue with admin retry and delete, and automatic recovery of jobs from crashed workers.
 - **Safe handlers:** Job types are an allowlist. `http.webhook` blocks private, loopback and link-local addresses (including cloud metadata), re-checks every redirect, and resolves DNS only to validated addresses. Payloads are validated at submit and again at run time.
@@ -207,6 +233,7 @@ Main application settings (`application.properties`):
 | `cloudtask.scheduler.reconcile-interval` | `PT60S` | Rebuild Redis queues from PostgreSQL (also at startup) |
 | `cloudtask.scheduler.reaper-interval` | `PT5S` | Recover jobs with expired leases |
 | `cloudtask.scheduler.promote-batch-size`, `.reconcile-batch-size`, `.reap-batch-size` | `100`, `500`, `100` | Batch sizes |
+| `cloudtask.schedules.*` | see Recurring jobs | Schedule cap, minimum interval, repair timings |
 | `cloudtask.worker.concurrency` | `4` | Jobs one worker runs at once |
 | `cloudtask.worker.lease-ms` | `30000` | Lease length, renewed every third of it |
 | `cloudtask.worker.poll-min-ms`, `.poll-max-ms` | `200`, `1000` | Poll backoff when the queue is empty |
@@ -506,6 +533,7 @@ These are measurements of this setup, not capacity claims. They will be measured
 - **Workflows:** There is no list endpoint (`GET /workflows/{id}` only), no per-job delay inside a workflow, and no way to cancel or delete one job of a workflow on its own. A workflow job's payload is shown by `GET /jobs/{id}`, not by the workflow.
 - **Observability gaps:** No alert rules. Logs are plain text, not JSON. Gauges are cached for up to 5 s. The per-user rate limit is not a metric. Grafana keeps the password `admin` if `GRAFANA_ADMIN_PASSWORD` is not set (reachable on loopback only). The v1 dashboard is still imported by hand, and a restarted Grafana container keeps it, but a recreated one does not (no volume).
 - **Live dashboard:** Events can be lost or arrive out of order; the table is only exact right after a (re)connect. The JWT is checked when the socket connects, so an open socket keeps receiving events after the token expires. The page lists the newest 100 jobs.
+- **Recurring jobs:** No update endpoint (delete and create again), no pause, no list of past fires, and `schedule_fires` rows are only removed with their schedule. A schedule cannot set `delaySeconds`, `maxAttempts` or `timeoutSeconds` (defaults apply). A fire skipped because the owner is at the active-job limit is not retried. The scheduler polls every `cloudtask.scheduler.poll-interval` (1 s), so a job appears up to about a second after its fire time.
 - **No real email:** `tasks.daily-digest` uses `LoggingEmailSender`, which only logs that a message would be sent. Users have no email address field.
 
 ---
@@ -514,7 +542,6 @@ These are measurements of this setup, not capacity claims. They will be measured
 
 Planned work, **not implemented**:
 
-- [ ] **Recurring jobs (F9):** Cron-style schedules.
 - [ ] **Hardening and deploy (F10):** Including Redis-backed rate limiting shared across replicas, and a rate limit on login.
 - [ ] **Docs and interview pack (F11).**
 
