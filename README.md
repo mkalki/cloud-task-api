@@ -24,6 +24,7 @@ flowchart LR
     Worker["worker<br/>(0..N replicas)"] --> Redis
     Worker --> PG
     Prom[Prometheus :9090] -->|scrape /actuator/prometheus| App
+    Prom -->|DNS discovery of every replica| Worker
     Graf[Grafana :3000] --> Prom
 ```
 
@@ -157,7 +158,7 @@ Design decisions are recorded in [`docs/adr/`](docs/adr/).
 - **Safe handlers:** Job types are an allowlist. `http.webhook` blocks private, loopback and link-local addresses (including cloud metadata), re-checks every redirect, and resolves DNS only to validated addresses. Payloads are validated at submit and again at run time.
 - **Traffic control & auditing:** Token-bucket rate limiting per user (default 100 requests per minute, returns `429` with `Retry-After`; auth and actuator paths are excluded), request limits of 72 KB on `POST /api/v1/jobs` and 1 MB on `POST /api/v1/workflows`, and audit log rows with user, IP address and User-Agent for registration, login, logout, token refresh, task changes, job and workflow submit and cancel, and admin actions.
 - **Versioned schema migrations:** Flyway applies migrations at startup. Hibernate only validates the schema (`ddl-auto=validate`). The `app` service owns migrations; `worker` has Flyway disabled.
-- **Observability:** Actuator health (database and Redis) and a Prometheus endpoint with JVM and HTTP metrics, plus a Grafana dashboard definition.
+- **Observability:** Actuator health (database and Redis); Prometheus metrics for queue depths, throughput by outcome, retries, attempt duration, schedule lag, lease expirations, live workers and the DEAD count, scraped from the app and every worker replica; a provisioned Grafana jobs dashboard; log lines tagged with `jobId`, `workerId` and `attempt`.
 
 ---
 
@@ -247,11 +248,11 @@ docker compose down -v                          # stop and DELETE the PostgreSQL
 | Service | Port | Notes |
 |---|---|---|
 | `app` | 8080 (API), 8081 (Actuator, `127.0.0.1` only) | `api,scheduler`. Heap `-Xmx384m`, memory limit 640 MB |
-| `worker` | none published | `worker`. Health on container port 8081. Heap `-Xmx256m`, memory limit 448 MB |
+| `worker` | none published | `worker`. Health and metrics on container port 8081 (scraped by Prometheus). Heap `-Xmx256m`, memory limit 448 MB |
 | `postgres` | 5432 | Published on `127.0.0.1` only |
 | `redis` | none published | AOF persistence, `redis_data` volume |
 | `prometheus` | 9090 | Config from `prometheus.yml` |
-| `grafana` | 3000 | No dashboard is mounted. See Observability & Monitoring |
+| `grafana` | 3000 | Prometheus data source and the CloudTask Jobs dashboard are provisioned. See Observability & Monitoring |
 
 To run outside Docker, start PostgreSQL and Redis, export `DB_USERNAME`, `DB_PASSWORD` and `JWT_SECRET`, then run `./mvnw spring-boot:run`. To run a worker on the same host, use a separate port: `SPRING_PROFILES_ACTIVE=worker SERVER_PORT=8081 java -jar target/cloud-task-api-0.0.1-SNAPSHOT.jar`.
 
@@ -367,9 +368,42 @@ Images are built on the instance. No container registry or image tagging is used
 
 ## Observability & Monitoring
 
-- **Actuator:** `/actuator/health` (components `db` and `redis`) and `/actuator/prometheus` are the exposed endpoints.
-- **Prometheus** (http://localhost:9090) scrapes `app:8081/actuator/prometheus` every 15 s. The worker is not scraped. There are no custom job or queue metrics; use `GET /api/v1/admin/queues` and `GET /api/v1/admin/workers` for queue and worker state.
-- **Grafana** (http://localhost:3000) runs without provisioning. Add Prometheus (`http://prometheus:9090`) as a data source and import `grafana/dashboards/cloudtask-dashboard.json`. The dashboard has eight panels: availability, JVM memory, HTTP request rate, HTTP 5xx rate, HTTP average response time, JVM heap %, process CPU %, and JVM live threads.
+- **Actuator:** `/actuator/health` (components `db` and `redis`) and `/actuator/prometheus` are the exposed endpoints, on management port 8081 in every role.
+- **Prometheus** (http://localhost:9090) scrapes every 15 s. Job `cloudtask` is `app:8081`. Job `cloudtask-worker` uses `dns_sd_configs` on the Compose service name `worker`: Docker's DNS returns one address per replica, so `docker compose up -d --scale worker=3` shows three `cloudtask-worker` targets under Status > Targets without editing `prometheus.yml`.
+- **Grafana** (http://localhost:3000) is provisioned from `grafana/provisioning/`: a Prometheus data source (uid `prometheus`) and the **CloudTask Jobs** dashboard (`grafana/dashboards/cloudtask-jobs-dashboard.json`, folder CloudTask). The v1 dashboard (`grafana/dashboards/cloudtask-dashboard.json`: availability, JVM memory, HTTP rate, 5xx rate, response time, heap %, CPU %, live threads) is unchanged and still imported by hand: Dashboards > New > Import, then pick the Prometheus data source.
+
+**Job metrics** (PRD FR-7.1, design in ADR 011). Names as Prometheus shows them:
+
+| Metric | Type | Tags | Recorded by | Meaning |
+|---|---|---|---|---|
+| `jobs_queue_depth` | gauge | `queue` = `scheduled`, `ready`, `processing` | scheduler role | `ZCARD` of each Redis queue |
+| `jobs_dead` | gauge | none | scheduler role | Rows with status `DEAD`, counted in PostgreSQL |
+| `workers_active` | gauge | none | scheduler role | Worker heartbeat keys in Redis |
+| `jobs_executed_total` | counter | `type`, `outcome` | worker, reaper | Finished attempts. `outcome` is `SUCCEEDED`, `FAILED`, `TIMEOUT`, `WORKER_LOST` or `FENCED` |
+| `jobs_attempt_duration_seconds` | histogram | `type` | worker | Handler run time per attempt (not recorded for `WORKER_LOST`) |
+| `jobs_retries_total` | counter | `type` | worker, reaper | Failed attempts scheduled to run again |
+| `jobs_lease_expired_total` | counter | none | reaper | Jobs taken back from a worker that stopped renewing its lease |
+| `jobs_schedule_lag_seconds` | histogram | none | worker | `started_at - run_at` when a worker claims a job |
+
+- **Bounded labels:** `type` is a registered handler type, or `unknown` for anything else. No metric is labelled with a job id, user id, worker id or payload value. A test checks this after real jobs run.
+- **Gauges come from one role:** queue depth, DEAD count and live workers are the same number whichever process reads them, so only the scheduler role registers them (a worker would repeat them and a `sum` would multiply them). The dashboard uses `max`. Each value is read at most once per `cloudtask.metrics.gauge-cache-ttl` (default `5s`). If Redis or PostgreSQL cannot be read, the gauge reports `NaN` and the panel shows a gap.
+- **`jobs_dead` instead of `jobs_dead_total`:** the Prometheus client strips `_total` from gauge names because the suffix is reserved for counters.
+- **Histograms:** duration and lag have fixed buckets (duration 10 ms to 1 h, lag 100 ms to 5 min), so Grafana computes p50 and p95 across all workers with `histogram_quantile`.
+- **Logs:** every log line printed by the worker and the scheduler while it handles a job carries `[jobId=... workerId=... attempt=...]` (SLF4J MDC, pattern `logging.pattern.level`), including lines from handlers. Each state transition has one log line: `job queued`, `job claimed`, `job finished`, `job failed, retry scheduled`, `job dead` and the reaper's recovery lines. Payloads are never logged.
+
+The dashboard panels: active workers (heartbeats and worker targets UP), DEAD jobs, lease expirations in the last 15 min, failure rate, queue depth by queue, throughput by outcome, failures and retries by type, attempt duration p50/p95 by type, schedule lag p50/p95, and the `up` state of each worker target.
+
+To fill the panels locally, start the stack with three workers and submit a mix of jobs:
+
+```bash
+docker compose up -d --build --scale worker=3
+TOKEN=...   # from POST /api/v1/auth/login
+for i in $(seq 1 200); do
+  curl -s -o /dev/null -X POST localhost:8080/api/v1/jobs -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' \
+    -d "{\"type\":\"demo.work\",\"maxAttempts\":3,\"payload\":{\"durationMs\":$((RANDOM % 2000)),\"failProbability\":0.3}}"
+done
+```
 
 ![CloudTask Grafana dashboard: availability and traffic](docs/images/cloudtask-grafana-dashboard1.png)
 
@@ -421,7 +455,7 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 - **At-least-once delivery:** A job can run twice after a worker crash or lost lease. `http.webhook` receivers should deduplicate on `X-Request-Id`.
 - **Priority starvation:** Low-priority jobs can wait indefinitely while higher-priority jobs keep arriving.
 - **Workflows:** There is no list endpoint (`GET /workflows/{id}` only), no per-job delay inside a workflow, and no way to cancel or delete one job of a workflow on its own. A workflow job's payload is shown by `GET /jobs/{id}`, not by the workflow.
-- **Observability gaps:** There are no custom job or queue metrics. The worker is not scraped by Prometheus, and Grafana is not provisioned automatically.
+- **Observability gaps:** No alert rules. Logs are plain text, not JSON. Gauges are cached for up to 5 s. The per-user rate limit is not a metric. Grafana uses its default admin login and is published on port 3000 (to be closed in F10). The v1 dashboard is still imported by hand.
 - **Live dashboard:** Events can be lost or arrive out of order; the table is only exact right after a (re)connect. The JWT is checked when the socket connects, so an open socket keeps receiving events after the token expires. The page lists the newest 100 jobs.
 - **No real email:** `tasks.daily-digest` uses `LoggingEmailSender`, which only logs that a message would be sent. Users have no email address field.
 
@@ -431,7 +465,6 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 
 Planned work, **not implemented**:
 
-- [ ] **Job observability (F7):** Low-cardinality job and queue metrics (by `type`, `status`, `queue`, `outcome`), worker scraping, and Grafana panels for them.
 - [ ] **Scale, chaos and load tests (F8):** Measured throughput and recovery under worker and Redis failures.
 - [ ] **Recurring jobs (F9):** Cron-style schedules.
 - [ ] **Hardening and deploy (F10):** Including Redis-backed rate limiting shared across replicas, and a rate limit on login.
