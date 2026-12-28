@@ -58,6 +58,7 @@ public class Worker implements SmartLifecycle {
 
     private final AtomicBoolean running = new AtomicBoolean();
     private final Semaphore slots;
+    private final AtomicInteger runningJobs = new AtomicInteger();
 
     private ThreadPoolExecutor jobPool;
     private ExecutorService handlerPool;
@@ -94,9 +95,12 @@ public class Worker implements SmartLifecycle {
         return workerId;
     }
 
-    /** Jobs this worker is running right now. */
+    /**
+     * Jobs this worker is running right now. Counted in {@link #runJob}, not from the free slots: the poll loop
+     * holds a slot while it asks Redis for a job, and that is not a running job.
+     */
     public int activeJobs() {
-        return properties.concurrency() - slots.availablePermits();
+        return runningJobs.get();
     }
 
     @Override
@@ -261,12 +265,14 @@ public class Worker implements SmartLifecycle {
     }
 
     private void runJob(ClaimedJob job) {
+        runningJobs.incrementAndGet();
         try (JobMdc ignored = JobMdc.put(job.id(), job.attempt(), workerId)) {
             runner.run(job);
         } catch (RuntimeException e) {
             log.error("job run failed unexpectedly jobId={} type={} attempt={} workerId={}: {}",
                     job.id(), job.type(), job.attempt(), workerId, e.toString());
         } finally {
+            runningJobs.decrementAndGet();
             slots.release();
         }
     }
