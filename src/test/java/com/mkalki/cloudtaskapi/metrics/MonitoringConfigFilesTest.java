@@ -38,11 +38,52 @@ class MonitoringConfigFilesTest {
                 .as(panel.path("title").asText()).isEqualTo("prometheus"));
     }
 
+    /**
+     * A percentile is only correct across workers when the bucket counts are added first: histogram_quantile over
+     * sum by (le). Averaging per-worker percentiles gives a number that is not a percentile of anything.
+     */
+    @Test
+    void everyPercentileAddsTheBucketsOfAllProcessesFirst() throws Exception {
+        JsonNode dashboard = new ObjectMapper().readTree(Files.readString(JOBS_DASHBOARD));
+        List<String> quantiles = expressions(dashboard).stream().filter(e -> e.contains("histogram_quantile")).toList();
+
+        assertThat(quantiles).isNotEmpty();
+        for (String expr : quantiles) {
+            assertThat(expr).as(expr)
+                    .containsPattern("histogram_quantile\\(0\\.\\d+, sum by \\(le(, \\w+)*\\) \\(rate\\(\\w+_bucket\\[")
+                    .doesNotContain("avg");
+        }
+    }
+
     @Test
     void theV1DashboardIsStillThere() throws Exception {
         JsonNode dashboard = new ObjectMapper().readTree(Files.readString(V1_DASHBOARD));
 
         assertThat(dashboard.path("spec").path("elements").size()).isEqualTo(8);
+    }
+
+    /** Prometheus has no login and Grafana's default login is admin/admin: neither may listen on every interface. */
+    @Test
+    void prometheusAndGrafanaArePublishedOnLoopbackOnlyAndGrafanaHasNoOpenDoor() throws Exception {
+        String compose = Files.readString(Path.of("compose.yaml"));
+
+        assertThat(compose).contains("\"127.0.0.1:9090:9090\"", "\"127.0.0.1:3000:3000\"");
+        assertThat(compose).doesNotContain("\"9090:9090\"", "\"3000:3000\"");
+        assertThat(compose).contains(
+                "GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD",
+                "GF_AUTH_ANONYMOUS_ENABLED: \"false\"",
+                "GF_USERS_ALLOW_SIGN_UP: \"false\"");
+    }
+
+    /** They read their mounted config only at start, and "compose up" does not recreate them when a file changes. */
+    @Test
+    void everyDeployRestartsPrometheusAndGrafanaAfterTheStackIsUp() throws Exception {
+        String cd = Files.readString(Path.of(".github/workflows/cd.yml"));
+
+        int up = cd.indexOf("docker compose up -d --no-build");
+        int restart = cd.indexOf("docker compose restart prometheus grafana");
+        assertThat(up).isPositive();
+        assertThat(restart).isGreaterThan(up);
     }
 
     @Test

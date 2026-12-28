@@ -86,6 +86,11 @@ jobs:
               docker compose logs --tail=100 app worker || true
               exit 1
             fi
+            # "up" recreates a container only when its service definition changes, not when a mounted file does,
+            # and git reset replaces prometheus.yml and the dashboard JSON with new files that a running container
+            # cannot see. A restart mounts the current files.
+            echo "Restarting Prometheus and Grafana to load the config of this commit..."
+            docker compose restart prometheus grafana
 
             echo "Waiting for application health check..."
             for i in {1..24}; do

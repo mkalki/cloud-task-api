@@ -92,8 +92,9 @@ services:
 
   prometheus:
     image: prom/prometheus
+    # Loopback only: Prometheus has no login. On EC2 open it through an SSH tunnel (see the README).
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     depends_on:
@@ -101,8 +102,15 @@ services:
 
   grafana:
     image: grafana/grafana
+    # Loopback only, like Prometheus. On EC2 open it through an SSH tunnel (see the README).
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    environment:
+      # Set GRAFANA_ADMIN_PASSWORD in .env. The fallback "admin" is for local use only; with the loopback-only port
+      # it is not reachable from outside the host.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
     # Provisioned at startup: the Prometheus data source and the CloudTask Jobs dashboard (read-only files).
     # The v1 dashboard (grafana/dashboards/cloudtask-dashboard.json) is still imported by hand; see the README.
     volumes:
