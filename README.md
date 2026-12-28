@@ -179,6 +179,7 @@ POSTGRES_DB=cloudtask
 POSTGRES_USER=cloudtask
 POSTGRES_PASSWORD=<your-database-password>
 JWT_SECRET=<long-random-secret>
+GRAFANA_ADMIN_PASSWORD=<grafana-admin-password>
 ```
 
 | Variable | Used by | Default | Meaning |
@@ -189,6 +190,7 @@ JWT_SECRET=<long-random-secret>
 | `JWT_SECRET` | application | none | Key used to sign access tokens |
 | `REDIS_HOST`, `REDIS_PORT` | application | `localhost`, `6379` | Compose sets `redis`, `6379` |
 | `SPRING_PROFILES_ACTIVE` | application | `api,scheduler` | Roles to run. Setting it replaces the default, so list every role |
+| `GRAFANA_ADMIN_PASSWORD` | `grafana` service | `admin` | Grafana `admin` password. Applied when the Grafana container is created. Always set it on a server |
 
 Main application settings (`application.properties`):
 
@@ -251,8 +253,10 @@ docker compose down -v                          # stop and DELETE the PostgreSQL
 | `worker` | none published | `worker`. Health and metrics on container port 8081 (scraped by Prometheus). Heap `-Xmx256m`, memory limit 448 MB |
 | `postgres` | 5432 | Published on `127.0.0.1` only |
 | `redis` | none published | AOF persistence, `redis_data` volume |
-| `prometheus` | 9090 | Config from `prometheus.yml` |
-| `grafana` | 3000 | Prometheus data source and the CloudTask Jobs dashboard are provisioned. See Observability & Monitoring |
+| `prometheus` | 127.0.0.1:9090 | Config from `prometheus.yml`. No login, so loopback only |
+| `grafana` | 127.0.0.1:3000 | Prometheus data source and the CloudTask Jobs dashboard are provisioned. Login `admin` / `GRAFANA_ADMIN_PASSWORD`. See Observability & Monitoring |
+
+On a server, open Prometheus and Grafana through an SSH tunnel instead of a public port: `ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 ec2-user@<host>`, then browse to http://localhost:3000. The CD workflow restarts both containers on every deploy, because they read `prometheus.yml` and the provisioning files only when they start.
 
 To run outside Docker, start PostgreSQL and Redis, export `DB_USERNAME`, `DB_PASSWORD` and `JWT_SECRET`, then run `./mvnw spring-boot:run`. To run a worker on the same host, use a separate port: `SPRING_PROFILES_ACTIVE=worker SERVER_PORT=8081 java -jar target/cloud-task-api-0.0.1-SNAPSHOT.jar`.
 
@@ -386,7 +390,8 @@ Images are built on the instance. No container registry or image tagging is used
 | `jobs_schedule_lag_seconds` | histogram | none | worker | `started_at - run_at` when a worker claims a job |
 
 - **Bounded labels:** `type` is a registered handler type, or `unknown` for anything else. No metric is labelled with a job id, user id, worker id or payload value. A test checks this after real jobs run.
-- **Gauges come from one role:** queue depth, DEAD count and live workers are the same number whichever process reads them, so only the scheduler role registers them (a worker would repeat them and a `sum` would multiply them). The dashboard uses `max`. Each value is read at most once per `cloudtask.metrics.gauge-cache-ttl` (default `5s`). If Redis or PostgreSQL cannot be read, the gauge reports `NaN` and the panel shows a gap.
+- **Gauges come from one role:** queue depth, DEAD count and live workers are the same number whichever process reads them, so only the scheduler role registers them (a worker would repeat them and a `sum` would multiply them). The dashboard uses `max`. Each value is read at most once per `cloudtask.metrics.gauge-cache-ttl` (default `5s`), and a scrape waits at most `cloudtask.metrics.gauge-read-timeout` (default `1s`) for each reading. If Redis or PostgreSQL cannot be read in time, the gauge reports `NaN`, the panel shows a gap, and every other metric of the scrape is still returned (a slow read finishes in the background; no second read starts meanwhile).
+- **What the counters do not say:** an attempt whose worker lost its lease but kept running is counted twice, as `WORKER_LOST` by the reaper and as `FENCED` by the worker (the `job_attempts` table has both rows too). `jobs_retries_total` counts automatic retries only; an admin retry of a DEAD job is not counted (`jobs_dead` drops instead).
 - **`jobs_dead` instead of `jobs_dead_total`:** the Prometheus client strips `_total` from gauge names because the suffix is reserved for counters.
 - **Histograms:** duration and lag have fixed buckets (duration 10 ms to 1 h, lag 100 ms to 5 min), so Grafana computes p50 and p95 across all workers with `histogram_quantile`.
 - **Logs:** every log line printed by the worker and the scheduler while it handles a job carries `[jobId=... workerId=... attempt=...]` (SLF4J MDC, pattern `logging.pattern.level`), including lines from handlers. Each state transition has one log line: `job queued`, `job claimed`, `job finished`, `job failed, retry scheduled`, `job dead` and the reaper's recovery lines. Payloads are never logged.
@@ -465,7 +470,7 @@ Unit tests (JUnit 5, Mockito) cover the job state machine, retry policy, address
 - **At-least-once delivery:** A job can run twice after a worker crash or lost lease. `http.webhook` receivers should deduplicate on `X-Request-Id`.
 - **Priority starvation:** Low-priority jobs can wait indefinitely while higher-priority jobs keep arriving.
 - **Workflows:** There is no list endpoint (`GET /workflows/{id}` only), no per-job delay inside a workflow, and no way to cancel or delete one job of a workflow on its own. A workflow job's payload is shown by `GET /jobs/{id}`, not by the workflow.
-- **Observability gaps:** No alert rules. Logs are plain text, not JSON. Gauges are cached for up to 5 s. The per-user rate limit is not a metric. Grafana uses its default admin login and is published on port 3000 (to be closed in F10). The v1 dashboard is still imported by hand.
+- **Observability gaps:** No alert rules. Logs are plain text, not JSON. Gauges are cached for up to 5 s. The per-user rate limit is not a metric. Grafana keeps the password `admin` if `GRAFANA_ADMIN_PASSWORD` is not set (reachable on loopback only). The v1 dashboard is still imported by hand, and a restarted Grafana container keeps it, but a recreated one does not (no volume).
 - **Live dashboard:** Events can be lost or arrive out of order; the table is only exact right after a (re)connect. The JWT is checked when the socket connects, so an open socket keeps receiving events after the token expires. The page lists the newest 100 jobs.
 - **No real email:** `tasks.daily-digest` uses `LoggingEmailSender`, which only logs that a message would be sent. Users have no email address field.
 

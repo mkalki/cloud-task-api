@@ -24,9 +24,13 @@ Two kinds of number exist:
   transaction commits. Grafana sums them over all targets.
 - **Global gauges are registered only in the scheduler role** (`JobGauges`). If every worker exposed queue depth,
   `sum` would multiply it by the number of replicas. With several schedulers the dashboard uses `max`.
-- **Gauges read lazily and cache for 5 s** (`CachedReading`). A failed read is cached too and reported as `NaN`, so a
-  Redis outage costs one timed-out read per 5 s instead of one per scrape, and the panel shows a gap instead of a
-  stale number.
+- **Gauges read lazily and cache for 5 s** (`CachedReading`). A failed read is cached too and reported as `NaN`, so
+  the panel shows a gap instead of a stale number.
+- **A scrape waits at most 1 s per reading** (`cloudtask.metrics.gauge-read-timeout`, added by the F7 audit). The read
+  runs on the reading's own thread; if it is slower, the gauge reports `NaN` and the read finishes in the background,
+  with no second read started until it does. Before this, PostgreSQL being down made `count(*)` wait 30 s for a
+  Hikari connection inside the scrape, Prometheus timed the scrape out after 10 s, and every metric of the app
+  (HTTP, JVM, pool) went missing at the moment it was needed.
 - **Duration and lag are histograms with fixed buckets**, not client-side percentiles. Percentiles computed inside
   one JVM cannot be combined across workers; bucket counts can (`histogram_quantile` over `sum by (le)`).
 - **Tags are bounded**: `type` is a registered handler type or `unknown`; `outcome` is the attempt-outcome enum;
@@ -43,8 +47,8 @@ Two kinds of number exist:
 - **Static targets `worker-1:8081, worker-2:8081`:** breaks as soon as the replica count changes.
 - **Gauges in every role and `max` in Grafana:** works, but N workers then all poll Redis and PostgreSQL for the
   same numbers. One role keeps the read load fixed.
-- **A scheduled refresher thread for the gauges:** reads even when nobody scrapes, and needs one more thread and
-  lifecycle. The lazy cache reads only on demand.
+- **A scheduled refresher thread for the gauges:** reads even when nobody scrapes. The lazy cache also runs its read
+  on a thread (for the timeout), but only when a scrape asks for it.
 - **JSON (structured) logs:** Boot 3.4+ supports them without a dependency, but they make `docker compose logs`
   harder to read for now. The MDC is in place, so switching later is one property.
 
@@ -57,4 +61,7 @@ Two kinds of number exist:
   `up{job="cloudtask"}` shows it.
 - `workers_active` comes from heartbeats (up to 15 s stale). `count(up{job="cloudtask-worker"} == 1)` is shown next
   to it as an independent check.
-- A scrape can wait up to the Redis timeout (2 s) once per cache period when Redis is down.
+- A scrape waits at most 3 s for the gauges (three readings, 1 s each), whatever state Redis and PostgreSQL are in.
+- With one Prometheus scraping every 15 s the 5 s cache never hits; it only bounds the reads when several clients
+  scrape. The read timeout, not the cache, is what protects the scrape during an outage.
+- Three daemon threads (one per reading) exist in the scheduler role. They are stopped when the context closes.
