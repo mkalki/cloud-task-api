@@ -74,7 +74,8 @@ services:
       <<: *database-env
       SPRING_PROFILES_ACTIVE: worker
       SPRING_FLYWAY_ENABLED: "false"
-      # Actuator (health) on its own port. The job API port of this process is not published.
+      # Actuator (health, prometheus) on its own port, unpublished. Prometheus finds every replica through
+      # Docker DNS (prometheus.yml, job cloudtask-worker). The job API port of this process is not published.
       MANAGEMENT_SERVER_PORT: "8081"
       # Heap below the container limit leaves room for metaspace, thread stacks and buffers.
       JAVA_TOOL_OPTIONS: "-Xmx256m"
@@ -102,6 +103,11 @@ services:
     image: grafana/grafana
     ports:
       - "3000:3000"
+    # Provisioned at startup: the Prometheus data source and the CloudTask Jobs dashboard (read-only files).
+    # The v1 dashboard (grafana/dashboards/cloudtask-dashboard.json) is still imported by hand; see the README.
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards/cloudtask-jobs-dashboard.json:/var/lib/grafana/dashboards/cloudtask-jobs-dashboard.json:ro
     depends_on:
       - prometheus
 

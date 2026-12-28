@@ -1,0 +1,152 @@
+{
+  "uid": "cloudtask-jobs",
+  "title": "CloudTask Jobs",
+  "description": "F7 job metrics. Global gauges come from the scheduler role (max over instances); counters and histograms are summed over the app and every worker replica.",
+  "tags": ["cloudtask"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "refresh": "10s",
+  "time": { "from": "now-30m", "to": "now" },
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Active workers",
+      "description": "workers_active: heartbeat keys in Redis. Scraped worker targets shown next to it.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 5 },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "value_and_name" },
+      "fieldConfig": { "defaults": { "unit": "none", "decimals": 0 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "max(workers_active)", "legendFormat": "heartbeats" },
+        { "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "count(up{job=\"cloudtask-worker\"} == 1)", "legendFormat": "targets UP" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "DEAD jobs",
+      "description": "jobs_dead: rows in status DEAD (the dead-letter queue), counted in PostgreSQL.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 5 },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] }
+        },
+        "overrides": []
+      },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "max(jobs_dead)", "legendFormat": "DEAD" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Lease expirations (last 15 min)",
+      "description": "jobs_lease_expired_total: jobs the reaper took back from a worker that stopped renewing its lease.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 5 },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area" },
+      "fieldConfig": { "defaults": { "unit": "none", "decimals": 0 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "sum(increase(jobs_lease_expired_total[15m])) or vector(0)", "legendFormat": "expired" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Failure rate (5 min)",
+      "description": "Share of finished attempts that were FAILED, TIMEOUT or WORKER_LOST.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 5 },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area" },
+      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 1 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "100 * (sum(rate(jobs_executed_total{outcome=~\"FAILED|TIMEOUT|WORKER_LOST\"}[5m])) or vector(0)) / sum(rate(jobs_executed_total[5m]))", "legendFormat": "failed %" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Queue depth by queue",
+      "description": "jobs_queue_depth: ZCARD of jobs:scheduled, jobs:ready and jobs:processing (cached 5 s).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 5, "w": 12, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "none", "decimals": 0 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "max by (queue) (jobs_queue_depth)", "legendFormat": "{{queue}}" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Throughput by outcome (attempts/s)",
+      "description": "jobs_executed_total: finished attempts per second, summed over all processes.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 5, "w": 12, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "sum by (outcome) (rate(jobs_executed_total[1m]))", "legendFormat": "{{outcome}}" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Failures and retries by type (per second)",
+      "description": "Failed attempts (FAILED, TIMEOUT, WORKER_LOST) and retries scheduled (jobs_retries_total).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 13, "w": 12, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "sum by (type) (rate(jobs_executed_total{outcome=~\"FAILED|TIMEOUT|WORKER_LOST\"}[1m]))", "legendFormat": "failed {{type}}" },
+        { "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "sum by (type) (rate(jobs_retries_total[1m]))", "legendFormat": "retry {{type}}" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Attempt duration p50 / p95 by type",
+      "description": "histogram_quantile over jobs_attempt_duration_seconds_bucket of every worker.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 13, "w": 12, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "histogram_quantile(0.50, sum by (le, type) (rate(jobs_attempt_duration_seconds_bucket[5m])))", "legendFormat": "p50 {{type}}" },
+        { "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "histogram_quantile(0.95, sum by (le, type) (rate(jobs_attempt_duration_seconds_bucket[5m])))", "legendFormat": "p95 {{type}}" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Schedule lag p50 / p95 (run_at to RUNNING)",
+      "description": "jobs_schedule_lag_seconds: time from a job's run_at until a worker claimed it.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 21, "w": 12, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "histogram_quantile(0.50, sum by (le) (rate(jobs_schedule_lag_seconds_bucket[5m])))", "legendFormat": "p50" },
+        { "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "histogram_quantile(0.95, sum by (le) (rate(jobs_schedule_lag_seconds_bucket[5m])))", "legendFormat": "p95" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Worker scrape targets (up)",
+      "description": "Scrape health of each worker replica (1 = UP). Found by DNS service discovery on the worker service.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 21, "w": 12, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "none", "decimals": 0, "min": 0, "max": 1 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "up{job=\"cloudtask-worker\"}", "legendFormat": "{{instance}}" }
+      ]
+    }
+  ]
+}

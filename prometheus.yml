@@ -2,8 +2,20 @@ global:
   scrape_interval: 15s
 
 scrape_configs:
+  # The app service (api + scheduler roles). The v1 Grafana panels filter on job="cloudtask".
   - job_name: "cloudtask"
     metrics_path: "/actuator/prometheus"
     static_configs:
       - targets:
           - "app:8081"
+
+  # Every replica of the worker service. Docker's DNS answers the service name "worker" with one A record per
+  # container, so "docker compose up --scale worker=3" gives three targets without editing this file.
+  - job_name: "cloudtask-worker"
+    metrics_path: "/actuator/prometheus"
+    dns_sd_configs:
+      - names:
+          - "worker"
+        type: "A"
+        port: 8081
+        refresh_interval: 15s

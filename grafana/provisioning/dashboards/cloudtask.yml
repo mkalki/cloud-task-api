@@ -1,0 +1,11 @@
+# Loads the dashboard files mounted into /var/lib/grafana/dashboards (see compose.yaml).
+apiVersion: 1
+
+providers:
+  - name: cloudtask
+    folder: CloudTask
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
