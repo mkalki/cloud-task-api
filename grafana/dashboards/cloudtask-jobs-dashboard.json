@@ -50,7 +50,7 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Lease expirations (last 15 min)",
+      "title": "Lease expirations (15 min)",
       "description": "jobs_lease_expired_total: jobs the reaper took back from a worker that stopped renewing its lease.",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "x": 12, "y": 0, "w": 6, "h": 5 },

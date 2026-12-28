@@ -405,6 +405,16 @@ for i in $(seq 1 200); do
 done
 ```
 
+![CloudTask Jobs dashboard: active workers, DEAD jobs, lease expirations, failure rate, queue depth by queue and throughput by outcome](docs/images/jobs-dashboard-overview.png)
+
+![CloudTask Jobs dashboard: failures and retries by type, attempt duration p50/p95, schedule lag p50/p95 and worker scrape targets](docs/images/jobs-dashboard-retries.png)
+
+*200 demo.work jobs with 30% injected failures on 3 workers: 192 succeeded and 8 exhausted their retries and went to the DLQ. The queues drained to zero and no job was lost.*
+
+**Verified run.** Prometheus showed 93 `FAILED` and 192 `SUCCEEDED` attempts and 85 retries. The numbers add up: 93 failed attempts = 85 retries + 8 final failures, and 192 succeeded + 8 dead = 200 jobs. The cumulative failure share was 32.6% (93 of 285 attempts); the 5-minute failure-rate panel read 29.0% in steady state. The p50/p95 values on the dashboard are estimates from fixed histogram buckets, not exact percentiles. This run checks that the metrics are correct; it is **not** a benchmark. Throughput and latency numbers come from the F8 load test.
+
+The v1 dashboard (HTTP and JVM):
+
 ![CloudTask Grafana dashboard: availability and traffic](docs/images/cloudtask-grafana-dashboard1.png)
 
 ![CloudTask Grafana dashboard: JVM and application metrics](docs/images/cloudtask-grafana-dashboard2.png)
