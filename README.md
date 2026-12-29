@@ -164,13 +164,23 @@ Design decisions are recorded in [`docs/adr/`](docs/adr/).
 
 ## Tech Stack
 
-- **Core Backend:** Java 21, Spring Boot 3.5, Spring Web, Spring Data JPA / Hibernate, Jakarta Validation, springdoc OpenAPI
-- **Database & Migrations:** PostgreSQL 18, Flyway (migrations `V2` to `V15` and a `B1` baseline), Redis 7 (job queues, Lua scripts, worker heartbeats)
-- **Security & Resilience:** Spring Security, JWT (jjwt) access tokens, hashed rotating refresh tokens, BCrypt, role-based access (`USER`, `ADMIN`), Bucket4j rate limiting, request-size limits, SSRF-safe webhook client (Apache HttpClient 5)
-- **Containerization & Cloud:** Docker (multi-stage build), Docker Compose, AWS EC2
-- **CI/CD:** GitHub Actions (CI build and test, CD deploy over SSH)
-- **Observability:** Spring Boot Actuator, Micrometer, Prometheus, Grafana
-- **Testing:** JUnit 5, Mockito, Spring Boot Test, Testcontainers (PostgreSQL and Redis)
+| Area | Technology | Version | Used for |
+|---|---|---|---|
+| Language | Java | 21 | Application code (Amazon Corretto in CI, Eclipse Temurin in the image) |
+| Framework | Spring Boot (Web, Validation, Security, Data JPA, Data Redis, WebSocket, Actuator) | 3.5.16 | REST API, STOMP over WebSocket, roles `api` / `scheduler` / `worker` |
+| Persistence | PostgreSQL + Hibernate | 18 | Source of truth for users, tasks, jobs, attempts, workflows, schedules, audit log |
+| Migrations | Flyway | managed by Spring Boot | Versioned schema (`V2` to `V15` and a `B1` baseline); Hibernate only validates |
+| Queue and cache | Redis (Lettuce client) | 7 (`redis:7-alpine`) | Scheduled and ready queues, leases, Lua scripts, heartbeats, Pub/Sub events. Disposable: rebuilt from PostgreSQL |
+| Authentication | Spring Security, jjwt, BCrypt | jjwt 0.13.0 | JWT access tokens, hashed rotating refresh tokens, `USER` / `ADMIN` roles |
+| Rate limiting | Bucket4j | 8.19.0 | Per-user token bucket (default 100 requests per minute) |
+| Outbound HTTP | Apache HttpClient 5 | managed by Spring Boot | SSRF-safe `http.webhook` handler |
+| API docs | springdoc OpenAPI | 2.8.13 | Swagger UI at `/swagger-ui` |
+| Observability | Micrometer, Prometheus, Grafana | images untagged (latest) | Job metrics, scraped from the app and every worker; provisioned dashboard |
+| Containers | Docker (multi-stage build), Docker Compose | Compose 2.24.4+ for `compose.prod.yaml` | One image for every role; `compose.prod.yaml` for the server |
+| Reverse proxy | Nginx + Let's Encrypt (certbot) | host package | HTTPS for cloudtask.dev, `/ws` upgrade, forwarded headers |
+| Cloud | AWS EC2 | t3.medium assumed | Single host running the whole stack |
+| CI/CD | GitHub Actions | | CI: build and test. CD: deploy over SSH, then health, worker and heartbeat checks |
+| Testing | JUnit 5, Mockito, Spring Boot Test, Testcontainers, Awaitility | managed by Spring Boot | Unit tests and integration tests against real PostgreSQL and Redis |
 
 ---
 
