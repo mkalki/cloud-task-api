@@ -81,12 +81,13 @@ class RequestSizeLimitFilterTest {
     }
 
     @Test
-    void defaultConfigurationLimitsJobAndWorkflowSubmissionOnly() {
+    void defaultConfigurationLimitsJobWorkflowAndScheduleSubmissionOnly() {
         RequestSizeLimitProperties defaults = new RequestSizeLimitProperties(null);
 
         assertThat(defaults.rules()).containsExactly(
                 new RequestSizeLimitProperties.Rule("POST", "/api/v1/jobs", DataSize.ofKilobytes(72)),
-                new RequestSizeLimitProperties.Rule("POST", "/api/v1/workflows", DataSize.ofMegabytes(1)));
+                new RequestSizeLimitProperties.Rule("POST", "/api/v1/workflows", DataSize.ofMegabytes(1)),
+                new RequestSizeLimitProperties.Rule("POST", "/api/v1/schedules", DataSize.ofKilobytes(72)));
     }
 
     private void assertPassesThrough(MockHttpServletRequest request, int bodySize) throws Exception {

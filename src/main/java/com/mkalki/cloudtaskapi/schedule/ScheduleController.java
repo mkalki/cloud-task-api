@@ -52,6 +52,7 @@ public class ScheduleController {
             @ApiResponse(responseCode = "400", description = "Invalid cron, time zone, job type or payload."),
             @ApiResponse(responseCode = "401", description = "Missing or invalid token."),
             @ApiResponse(responseCode = "403", description = "The payload asks for something this user may not do."),
+            @ApiResponse(responseCode = "413", description = "The request body is larger than 72 KB."),
             @ApiResponse(responseCode = "429", description = "Rate limit hit, or the schedule limit is reached.")
     })
     @PostMapping
