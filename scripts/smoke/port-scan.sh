@@ -4,13 +4,13 @@
 # It tries a TCP connection to each port and compares the result with what compose.prod.yaml and the security group
 # should allow. Exit 0 when every port is as expected, 1 otherwise.
 #
-# Expected:  22 (SSH, your IP only), 80 (redirect to HTTPS), 443 (Nginx, HTTPS): open
+# Expected:  22 (SSH, key login only; open to all so the GitHub Actions deploy can connect),
+#            80 (redirect to HTTPS), 443 (Nginx, HTTPS): open
 #            8080 app (reached through Nginx only), 8081 actuator, 3000 Grafana, 5432 PostgreSQL, 6379 Redis,
 #            9090 Prometheus: closed
-# Port 22 counts as open only when you run this from the IP the security group allows.
 #
 # For a second opinion, if nmap is installed:  nmap -Pn -p 22,80,443,3000,5432,6379,8080,8081,9090 <host>
-# On the host itself, every listener except 8080 and 22 must be on 127.0.0.1 (or not listed at all):
+# On the host itself, every listener except 22, 80 and 443 must be on 127.0.0.1 (or not listed at all):
 #   sudo ss -tlnp
 
 set -uo pipefail

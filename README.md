@@ -407,7 +407,7 @@ Images are built on the instance. No container registry or image tagging is used
 
 | Name | Kind | Meaning |
 |---|---|---|
-| `EC2_HOST`, `EC2_SSH_KEY` | secret | SSH target and private key |
+| `EC2_HOST`, `EC2_SSH_KEY` | secret | SSH target and private key. Set `EC2_HOST` to `cloudtask.dev` (or the instance's public IPv4), never the private `172.31.x.x` address: GitHub's runners cannot reach it, and the deploy fails with `dial tcp ***:22: i/o timeout` |
 | `CD_ADMIN_USERNAME`, `CD_ADMIN_PASSWORD` | secret | An `ADMIN` account used only by the deploy check. Credentials, not a token: access tokens expire after one hour |
 | `RUN_SMOKE` | variable | `true` runs the end-to-end smoke test after every deploy (creates one `smoke-*` user per run) |
 
@@ -440,7 +440,7 @@ Every service restarts unless stopped, and Docker keeps at most 3 x 10 MB of log
 
 A t3.small (2 GiB) does not fit this profile: even with one worker the limits add up to 1,952 MiB. Lower `WORKER_REPLICAS` in `.env` only on an instance with room to spare.
 
-**Security group:** inbound `80/tcp` and `443/tcp` from anywhere (Nginx) and `22/tcp` from your own IP only. Nothing else; port 8080 is reached only by Nginx on the host. Grafana is reached through an SSH tunnel: `ssh -L 3000:127.0.0.1:3000 ec2-user@<host>`, then http://localhost:3000. Prometheus has no published port at all on the server; query it with `docker compose exec prometheus wget -qO- 'http://localhost:9090/api/v1/targets'`, or through Grafana's Explore view.
+**Security group:** inbound `80/tcp`, `443/tcp` (Nginx) and `22/tcp` from anywhere (`0.0.0.0/0`). Nothing else; port 8080 is reached only by Nginx on the host. Port 22 stays open to all because GitHub-hosted runners connect from changing IP addresses; limiting it to your own IP blocks every deploy. SSH accepts key login only. To restrict it later, use a self-hosted runner or open 22 for the runner's IP at the start of each deploy. Grafana is reached through an SSH tunnel: `ssh -L 3000:127.0.0.1:3000 ec2-user@<host>`, then http://localhost:3000. Prometheus has no published port at all on the server; query it with `docker compose exec prometheus wget -qO- 'http://localhost:9090/api/v1/targets'`, or through Grafana's Explore view.
 
 **Checks after a deploy:**
 

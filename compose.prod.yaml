@@ -16,7 +16,8 @@
 #   127.0.0.1:8081     actuator (health, prometheus)              (host only; used by the CD health check)
 #   127.0.0.1:3000     Grafana                                    (reach it with: ssh -L 3000:localhost:3000 ec2-user@HOST)
 #   not published      PostgreSQL, Redis, Prometheus, workers
-# Port 22 (SSH) is open for the owner's IP only, in the security group, not here.
+# Port 22 (SSH) is opened in the security group, not here: to 0.0.0.0/0, because the GitHub Actions runner that
+# deploys has no fixed IP. Login is key-only.
 
 x-logging: &logging
   driver: json-file
