@@ -25,16 +25,16 @@ fail() { echo "SMOKE FAILED: $*" >&2; exit 1; }
 # json <python expression on the parsed body "d"> : reads JSON on stdin and prints the expression.
 json() { "$PY" -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 
-# request METHOD PATH [BODY]: prints the body; the HTTP status goes to the global STATUS.
+# request METHOD PATH [BODY]: sets the globals STATUS (HTTP status) and REPLY (body); prints nothing.
+# Never call it inside $(...): a command substitution runs in a subshell and STATUS would be lost.
 request() {
-    local method="$1" path="$2" body="${3:-}" out
+    local method="$1" path="$2" body="${3:-}"
     local args=(-sS -o /tmp/smoke-body.$$ -w '%{http_code}' -X "$method" -H 'Content-Type: application/json')
     [ -n "${TOKEN:-}" ] && args+=(-H "Authorization: Bearer $TOKEN")
     [ -n "$body" ] && args+=(--data "$body")
     STATUS="$(curl "${args[@]}" "$API$path")" || fail "$method $path: no connection to $BASE_URL"
-    out="$(cat /tmp/smoke-body.$$)"
+    REPLY="$(cat /tmp/smoke-body.$$)"
     rm -f /tmp/smoke-body.$$
-    printf '%s' "$out"
 }
 
 echo "smoke: target $BASE_URL"
@@ -45,9 +45,10 @@ USERNAME="smoke-$(date +%s)-$RANDOM"
 PASSWORD="Sm0ke$("$PY" -c 'import secrets; print(secrets.token_hex(12))')"
 CREDENTIALS="{\"username\": \"$USERNAME\", \"password\": \"$PASSWORD\"}"
 
-request POST /auth/register "$CREDENTIALS" >/dev/null
+request POST /auth/register "$CREDENTIALS"
 [ "$STATUS" = "201" ] || fail "register answered $STATUS"
-LOGIN="$(request POST /auth/login "$CREDENTIALS")"
+request POST /auth/login "$CREDENTIALS"
+LOGIN="$REPLY"
 [ "$STATUS" = "200" ] || fail "login answered $STATUS"
 TOKEN="$(printf '%s' "$LOGIN" | json 'd["accessToken"]')"
 echo "smoke: registered $USERNAME"
@@ -61,7 +62,8 @@ WORKFLOW='{"name": "smoke-diamond",
     {"key": "d", "type": "demo.work", "payload": {"durationMs": 200}, "maxAttempts": 3}],
   "dependencies": [{"from": "a", "to": "b"}, {"from": "a", "to": "c"},
                    {"from": "b", "to": "d"}, {"from": "c", "to": "d"}]}'
-CREATED="$(request POST /workflows "$WORKFLOW")"
+request POST /workflows "$WORKFLOW"
+CREATED="$REPLY"
 [ "$STATUS" = "201" ] || fail "workflow submit answered $STATUS: $CREATED"
 WORKFLOW_ID="$(printf '%s' "$CREATED" | json 'd["id"]')"
 echo "smoke: submitted workflow $WORKFLOW_ID"
@@ -69,7 +71,8 @@ echo "smoke: submitted workflow $WORKFLOW_ID"
 # ---------- 3. wait ----------
 deadline=$((SECONDS + TIMEOUT))
 while true; do
-    BODY="$(request GET "/workflows/$WORKFLOW_ID")"
+    request GET "/workflows/$WORKFLOW_ID"
+    BODY="$REPLY"
     [ "$STATUS" = "200" ] || fail "workflow read answered $STATUS"
     WF_STATUS="$(printf '%s' "$BODY" | json 'd["status"]')"
     case "$WF_STATUS" in
@@ -84,7 +87,8 @@ echo "smoke: workflow SUCCEEDED in about $((SECONDS - deadline + TIMEOUT))s"
 # ---------- 4. attempts and order ----------
 for key in a b c d; do
     JOB_ID="$(printf '%s' "$BODY" | json "[j['jobId'] for j in d['jobs'] if j['key'] == '$key'][0]")"
-    JOB="$(request GET "/jobs/$JOB_ID")"
+    request GET "/jobs/$JOB_ID"
+    JOB="$REPLY"
     [ "$STATUS" = "200" ] || fail "job $key read answered $STATUS"
     CHECK="$(printf '%s' "$JOB" | json "'ok' if d['status'] == 'SUCCEEDED' and d['attempt'] == 1 and len(d['attempts']) == 1 and d['attempts'][0]['outcome'] == 'SUCCEEDED' else 'status=%s attempt=%s attempts=%s' % (d['status'], d['attempt'], [a['outcome'] for a in d['attempts']])")"
     [ "$CHECK" = "ok" ] || fail "job $key: expected SUCCEEDED in one attempt, got $CHECK"
