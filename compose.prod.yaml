@@ -1,0 +1,99 @@
+# Production override for the EC2 host. Used with compose.yaml, which it needs:
+#   docker compose -f compose.yaml -f compose.prod.yaml up -d --no-build
+# The CD workflow sets COMPOSE_FILE to this pair. Needs Docker Compose 2.24 or newer (for "!reset" and "!override").
+#
+# SIZING ASSUMPTION: one EC2 t3.medium (2 vCPU, 4 GiB RAM), Amazon Linux, one 20 GiB gp3 volume.
+# Memory limits add up to 2,400 MiB (app 640 + 2 workers x 448 + postgres 384 + redis 128 + prometheus 192 +
+# grafana 192). That leaves about 1.6 GiB for the operating system, Docker and the page cache of PostgreSQL.
+# Each JVM heap (-Xmx) is about 60% of its container limit; the rest is metaspace, thread stacks and buffers.
+# A t3.small (2 GiB) cannot hold this profile. Do not just lower WORKER_REPLICAS there: even with one worker the
+# limits add up to 1,952 MiB. Use a t3.medium or larger, or drop prometheus and grafana from the host.
+# More workers: set WORKER_REPLICAS in .env on the host (one worker is 448 MiB and one vCPU is shared by all).
+#
+# Network exposure after this file is applied (checked by scripts/smoke/port-scan.sh):
+#   0.0.0.0:80, :443   Nginx on the host (not in this file): HTTPS for cloudtask.dev, 80 redirects to 443
+#   127.0.0.1:8080     API, Swagger, dashboard page, WebSocket    (reached only through Nginx)
+#   127.0.0.1:8081     actuator (health, prometheus)              (host only; used by the CD health check)
+#   127.0.0.1:3000     Grafana                                    (reach it with: ssh -L 3000:localhost:3000 ec2-user@HOST)
+#   not published      PostgreSQL, Redis, Prometheus, workers
+# Port 22 (SSH) is open for the owner's IP only, in the security group, not here.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    # The base file publishes 5432 on loopback for local psql. On the server nobody needs it:
+    # use "docker compose exec postgres psql" instead.
+    ports: !reset []
+    restart: unless-stopped
+    mem_limit: 384m
+    logging: *logging
+    # 60 connections: the app and two workers use at most 10 each (Hikari default), with room for psql and Flyway.
+    command:
+      - postgres
+      - -c
+      - shared_buffers=96MB
+      - -c
+      - max_connections=60
+
+  redis:
+    restart: unless-stopped
+    mem_limit: 128m
+    logging: *logging
+    # noeviction: when the 64 MB are full, writes fail loudly. Evicting would silently drop queue entries, and the
+    # reconciler would then have to rebuild them from PostgreSQL. Redis stays disposable, but never quietly lossy.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "64mb", "--maxmemory-policy", "noeviction"]
+
+  app:
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx384m -XX:+ExitOnOutOfMemoryError"
+      # Hibernate prints every SQL statement by default (spring.jpa.show-sql=true): too noisy and too slow for a server.
+      SPRING_JPA_SHOW_SQL: "false"
+    mem_limit: 640m
+    # Loopback only: Nginx on the host (https://cloudtask.dev) proxies to 127.0.0.1:8080, so the app is never reached
+    # around the proxy, even if the security group opens 8080 by mistake. Actuator 8081 is for the CD health check.
+    ports: !override
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+
+  worker:
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx256m -XX:+ExitOnOutOfMemoryError"
+      SPRING_JPA_SHOW_SQL: "false"
+    mem_limit: 448m
+    deploy:
+      replicas: ${WORKER_REPLICAS:-2}
+
+  prometheus:
+    # Grafana reads it over the Compose network. To look at it yourself:
+    #   docker compose exec prometheus wget -qO- 'http://localhost:9090/api/v1/targets'
+    ports: !reset []
+    restart: unless-stopped
+    mem_limit: 192m
+    logging: *logging
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=1GB
+
+  grafana:
+    restart: unless-stopped
+    mem_limit: 192m
+    logging: *logging
+    environment:
+      # The base file falls back to "admin" for local use. On the server a missing password stops the deploy.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env on the host}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    # ports: the base file publishes 127.0.0.1:3000 only. The security group must not open 3000.
