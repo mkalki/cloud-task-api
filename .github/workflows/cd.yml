@@ -19,19 +19,41 @@ jobs:
     steps:
       - name: Deploy to EC2
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          # A dedicated ADMIN account used only by this health check (see the README "Deployment" section).
+          # Credentials rather than a token: access tokens expire after one hour, so a stored token would go stale.
+          CD_ADMIN_USERNAME: ${{ secrets.CD_ADMIN_USERNAME }}
+          CD_ADMIN_PASSWORD: ${{ secrets.CD_ADMIN_PASSWORD }}
+          # Repository variable (Settings > Secrets and variables > Actions > Variables). "true" runs the smoke test.
+          RUN_SMOKE: ${{ vars.RUN_SMOKE }}
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ec2-user
           key: ${{ secrets.EC2_SSH_KEY }}
           command_timeout: 30m
+          envs: CD_ADMIN_USERNAME,CD_ADMIN_PASSWORD,RUN_SMOKE
 
           script: |
-            set -e
+            set -euo pipefail
 
             cd /home/ec2-user/cloud-task-api
+            # Every "docker compose" below uses the production override (compose.prod.yaml).
+            export COMPOSE_FILE=compose.yaml:compose.prod.yaml
+
+            # Prints the state and recent logs of every service, then stops the deploy.
+            fail() {
+              echo "DEPLOY FAILED: $1"
+              docker compose ps -a || true
+              docker compose logs --no-color --tail=200 app worker postgres redis || true
+              exit 1
+            }
 
             git fetch origin
             git reset --hard origin/main
+
+            # compose.prod.yaml uses "!reset" and "!override", which need Docker Compose 2.24.4 or newer.
+            docker compose version
+            docker compose config --quiet || fail "the compose files are invalid on this host (Compose too old, or .env incomplete)"
 
             echo "Cleaning up disk space on EC2..."
             docker system prune -af || true
@@ -47,10 +69,9 @@ jobs:
               fi
 
               if [ "$attempt" -eq 3 ]; then
-                echo "Failed to pull base images"
                 echo "Available disk space:"
                 df -h /
-                exit 1
+                fail "could not pull base images"
               fi
 
               echo "Base image pull failed; retrying..."
@@ -68,10 +89,7 @@ jobs:
               fi
 
               if [ "$attempt" -eq 3 ]; then
-                echo "Application image build failed"
-                docker compose ps
-                docker compose logs --tail=100 app || true
-                exit 1
+                fail "application image build failed"
               fi
 
               echo "Build failed; retrying..."
@@ -79,52 +97,107 @@ jobs:
             done
 
             echo "Starting containers..."
-            # One worker replica on EC2. The worker service waits for the app to be healthy.
-            if ! docker compose up -d --no-build --remove-orphans --scale worker=1; then
-              echo "docker compose up failed"
-              docker compose ps
-              docker compose logs --tail=100 app worker || true
-              exit 1
-            fi
+            # The number of workers comes from WORKER_REPLICAS in .env (default 2, see compose.prod.yaml).
+            docker compose up -d --no-build --remove-orphans || fail "docker compose up failed"
             # "up" recreates a container only when its service definition changes, not when a mounted file does,
             # and git reset replaces prometheus.yml and the dashboard JSON with new files that a running container
             # cannot see. A restart mounts the current files.
             echo "Restarting Prometheus and Grafana to load the config of this commit..."
             docker compose restart prometheus grafana
 
-            echo "Waiting for application health check..."
-            for i in {1..24}; do
-              if curl -fsS http://localhost:8081/actuator/health; then
-                echo
-                echo "Application is healthy"
+            # 1. The app is UP, and so are its database and Redis components.
+            echo "Waiting for application health (db and redis UP)..."
+            for i in $(seq 1 24); do
+              health=$(curl -sS http://localhost:8081/actuator/health || true)
+              verdict=$(printf '%s' "$health" | python3 -c '
+            import json, sys
+            try:
+                d = json.load(sys.stdin)
+            except ValueError:
+                print("not ready"); sys.exit()
+            parts = d.get("components", {})
+            states = {name: parts.get(name, {}).get("status") for name in ("db", "redis")}
+            print("ok" if d.get("status") == "UP" and all(s == "UP" for s in states.values())
+                  else "status=%s %s" % (d.get("status"), states))
+            ')
+              if [ "$verdict" = "ok" ]; then
+                echo "Application, database and Redis are UP"
                 break
               fi
-
-              echo "Attempt $i/24: Application is not ready yet..."
-              sleep 5
-
-              if [ "$i" -eq 24 ]; then
-                echo "Application failed health check"
-                docker compose ps
-                docker compose logs --tail=100 app || true
-                exit 1
-              fi
-            done
-
-            echo "Waiting for the worker health check..."
-            for i in {1..24}; do
-              worker_id=$(docker compose ps -q worker | head -n 1)
-              status=$(docker inspect --format '{{.State.Health.Status}}' "$worker_id" 2>/dev/null || echo "missing")
-              if [ "$status" = "healthy" ]; then
-                echo "Worker is healthy"
-                exit 0
-              fi
-
-              echo "Attempt $i/24: worker status is $status"
+              echo "Attempt $i/24: $verdict"
+              [ "$i" -eq 24 ] && fail "application health check did not pass: $verdict"
               sleep 5
             done
 
-            echo "Worker failed health check"
-            docker compose ps
-            docker compose logs --tail=100 worker || true
-            exit 1
+            # 2. Every worker container passes its own health check.
+            echo "Waiting for the worker containers..."
+            for i in $(seq 1 24); do
+              ids=$(docker compose ps -q worker)
+              [ -n "$ids" ] || fail "no worker container is running"
+              unhealthy=0
+              for id in $ids; do
+                status=$(docker inspect --format '{{.State.Health.Status}}' "$id" 2>/dev/null || echo missing)
+                [ "$status" = "healthy" ] || unhealthy=$((unhealthy + 1))
+              done
+              if [ "$unhealthy" -eq 0 ]; then
+                echo "All $(echo "$ids" | wc -w) worker container(s) are healthy"
+                break
+              fi
+              echo "Attempt $i/24: $unhealthy worker container(s) not healthy yet"
+              [ "$i" -eq 24 ] && fail "worker containers did not become healthy"
+              sleep 5
+            done
+
+            # 3. At least one worker heartbeat is visible to the API (GET /api/v1/admin/workers, ADMIN only).
+            # A healthy container only proves the JVM is up; the heartbeat proves the worker loop reaches Redis.
+            if [ -z "${CD_ADMIN_USERNAME:-}" ] || [ -z "${CD_ADMIN_PASSWORD:-}" ]; then
+              fail "secrets CD_ADMIN_USERNAME and CD_ADMIN_PASSWORD are not set"
+            fi
+            # The JSON body is built by Python so that quotes in the password cannot break it. Nothing is echoed.
+            login_body=$(python3 -c 'import json, os; print(json.dumps({"username": os.environ["CD_ADMIN_USERNAME"], "password": os.environ["CD_ADMIN_PASSWORD"]}))')
+            token=$(curl -sS -X POST http://localhost:8080/api/v1/auth/login \
+                      -H 'Content-Type: application/json' --data "$login_body" \
+                    | python3 -c 'import json, sys; print(json.load(sys.stdin).get("accessToken", ""))' || true)
+            [ -n "$token" ] || fail "the CD admin account could not log in"
+
+            echo "Waiting for a worker heartbeat..."
+            for i in $(seq 1 12); do
+              code=$(curl -sS -o /tmp/cd-workers.json -w '%{http_code}' \
+                       -H "Authorization: Bearer $token" http://localhost:8080/api/v1/admin/workers || echo 000)
+              if [ "$code" = "403" ]; then
+                fail "the CD account is not an ADMIN"
+              fi
+              live=$(python3 -c 'import json; print(len(json.load(open("/tmp/cd-workers.json"))))' 2>/dev/null || echo 0)
+              if [ "$code" = "200" ] && [ "$live" -ge 1 ]; then
+                echo "$live worker(s) sending heartbeats"
+                break
+              fi
+              echo "Attempt $i/12: HTTP $code, $live live worker(s)"
+              [ "$i" -eq 12 ] && fail "no worker heartbeat seen by the API"
+              sleep 5
+            done
+            rm -f /tmp/cd-workers.json
+
+            # 4. Optional end-to-end check: a diamond workflow must finish (repository variable RUN_SMOKE=true).
+            if [ "${RUN_SMOKE:-}" = "true" ]; then
+              echo "Running the end-to-end smoke test..."
+              bash scripts/smoke/e2e.sh http://localhost:8080 || fail "end-to-end smoke test failed"
+            fi
+
+            echo "Deploy verified"
+
+      # Runs only when the step above failed for a reason its own fail() did not catch (an SSH timeout, say).
+      - name: Collect container logs
+        if: failure()
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            cd /home/ec2-user/cloud-task-api
+            export COMPOSE_FILE=compose.yaml:compose.prod.yaml
+            docker compose ps -a || true
+            docker compose logs --no-color --tail=300 || true
+            df -h / || true
+            free -m || true
