@@ -184,7 +184,7 @@ Design decisions are recorded in [`docs/adr/`](docs/adr/).
 - **Live dashboard:** `dashboard.html` shows your jobs changing status in real time over STOMP/WebSocket, fed through Redis Pub/Sub from every role. Each user receives only their own events; admins also see dead jobs, queue depths and workers.
 - **Reliable execution:** Priority and delayed queues, leases with fencing, retries with full-jitter backoff, a dead-letter queue with admin retry and delete, and automatic recovery of jobs from crashed workers.
 - **Safe handlers:** Job types are an allowlist. `http.webhook` blocks private, loopback and link-local addresses (including cloud metadata), re-checks every redirect, and resolves DNS only to validated addresses. Payloads are validated at submit and again at run time.
-- **Traffic control & auditing:** Token-bucket rate limiting per user (default 100 requests per minute, returns `429` with `Retry-After`; auth and actuator paths are excluded), request limits of 72 KB on `POST /api/v1/jobs` and 1 MB on `POST /api/v1/workflows`, and audit log rows with user, IP address and User-Agent for registration, login, logout, token refresh, task changes, job and workflow submit and cancel, and admin actions.
+- **Traffic control & auditing:** Token-bucket rate limiting per user (default 100 requests per minute, returns `429` with `Retry-After`; auth and actuator paths are excluded), request limits of 72 KB on `POST /api/v1/jobs` and `POST /api/v1/schedules` and 1 MB on `POST /api/v1/workflows`, and audit log rows with user, IP address and User-Agent for registration, login, logout, token refresh, task changes, job and workflow submit and cancel, and admin actions.
 - **Versioned schema migrations:** Flyway applies migrations at startup. Hibernate only validates the schema (`ddl-auto=validate`). The `app` service owns migrations; `worker` has Flyway disabled.
 - **Observability:** Actuator health (database and Redis); Prometheus metrics for queue depths, throughput by outcome, retries, attempt duration, schedule lag, lease expirations, live workers and the DEAD count, scraped from the app and every worker replica; a provisioned Grafana jobs dashboard; log lines tagged with `jobId`, `workerId` and `attempt`.
 - **Chaos and load tests:** Scripts kill workers and the scheduler, restart and flush Redis, pause PostgreSQL and race 50 duplicate submits, then check that no job was lost or completed twice. A load harness measures throughput and latency (see Performance).
@@ -244,7 +244,7 @@ Main application settings (`application.properties`):
 | `cloudtask.webhook.connect-timeout-ms`, `.read-timeout-ms`, `.total-timeout-ms` | `5000`, `10000`, `30000` | Webhook timeouts |
 | `cloudtask.webhook.max-response-bytes`, `.max-redirects` | `1048576`, `3` | Webhook response and redirect limits |
 | `cloudtask.webhook.allow-loopback` | `false` | Tests only. Never enable in production |
-| `cloudtask.request-size.rules[n].method` / `.path` / `.max-size` | `POST` `/api/v1/jobs` `72KB`, `POST` `/api/v1/workflows` `1MB` | Request body limit per path. Setting any rule replaces the default list |
+| `cloudtask.request-size.rules[n].method` / `.path` / `.max-size` | `POST` `/api/v1/jobs` `72KB`, `POST` `/api/v1/workflows` `1MB`, `POST` `/api/v1/schedules` `72KB` | Request body limit per path. Setting any rule replaces the default list |
 
 ### Local Deployment (Docker Compose)
 
@@ -286,7 +286,7 @@ docker compose down -v                          # stop and DELETE the PostgreSQL
 | `prometheus` | 127.0.0.1:9090 | Config from `prometheus.yml`. No login, so loopback only |
 | `grafana` | 127.0.0.1:3000 | Prometheus data source and the CloudTask Jobs dashboard are provisioned. Login `admin` / `GRAFANA_ADMIN_PASSWORD`. See Observability & Monitoring |
 
-On a server, open Prometheus and Grafana through an SSH tunnel instead of a public port: `ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 ec2-user@<host>`, then browse to http://localhost:3000. The CD workflow restarts both containers on every deploy, because they read `prometheus.yml` and the provisioning files only when they start.
+These are the local ports. On the server, `compose.prod.yaml` removes the PostgreSQL and Prometheus ports (see Production profile). Open Grafana through an SSH tunnel instead of a public port: `ssh -L 3000:127.0.0.1:3000 ec2-user@<host>`, then browse to http://localhost:3000. The CD workflow restarts both containers on every deploy, because they read `prometheus.yml` and the provisioning files only when they start.
 
 To run outside Docker, start PostgreSQL and Redis, export `DB_USERNAME`, `DB_PASSWORD` and `JWT_SECRET`, then run `./mvnw spring-boot:run`. To run a worker on the same host, use a separate port: `SPRING_PROFILES_ACTIVE=worker SERVER_PORT=8081 java -jar target/cloud-task-api-0.0.1-SNAPSHOT.jar`.
 
@@ -390,13 +390,67 @@ Job handlers (`type`):
 ## CI/CD & Production Deployment
 
 1. **Continuous Integration** (`.github/workflows/ci.yml`): on every push and pull request to `main`, GitHub Actions sets up JDK 21 (Corretto) and a PostgreSQL 18 service, then runs `./mvnw clean package`. This runs the full test suite (Testcontainers starts its own PostgreSQL and Redis) and builds the JAR. CI does not build or publish a Docker image.
-2. **Continuous Deployment** (`.github/workflows/cd.yml`): when CI succeeds for a push to `main`, the workflow connects to EC2 over SSH (`EC2_HOST`, `EC2_SSH_KEY` secrets) and:
+2. **Continuous Deployment** (`.github/workflows/cd.yml`): when CI succeeds for a push to `main`, the workflow connects to EC2 over SSH and:
    - runs `git fetch` and `git reset --hard origin/main` in the checkout on the instance;
+   - sets `COMPOSE_FILE=compose.yaml:compose.prod.yaml`, so every Compose command uses the production profile, and checks the files with `docker compose config`;
    - prunes unused Docker data (not volumes), pulls base images and builds the `app` image on the instance, with retries;
-   - starts the stack with `docker compose up -d --no-build --remove-orphans --scale worker=1`;
-   - waits up to 2 minutes for `GET http://localhost:8081/actuator/health` on the app, then for the worker container's health check, and fails the deployment if either is not healthy (printing `docker compose ps` and recent logs).
+   - starts the stack with `docker compose up -d --no-build --remove-orphans` (`WORKER_REPLICAS` workers, default 2);
+   - waits until `GET http://localhost:8081/actuator/health` is `UP` **and** its `db` and `redis` components are `UP`;
+   - waits until every worker container is healthy;
+   - logs in as a dedicated admin account and waits until `GET /api/v1/admin/workers` lists at least one worker heartbeat (a healthy container only shows that the JVM is up; the heartbeat shows that the worker loop reaches Redis);
+   - if the repository variable `RUN_SMOKE` is `true`, runs `scripts/smoke/e2e.sh` on the host;
+   - on any failure prints `docker compose ps -a` and the last 200 log lines of `app`, `worker`, `postgres` and `redis`. A second step (`if: failure()`) collects all container logs, disk and memory use, for failures the script itself did not catch.
 
 Images are built on the instance. No container registry or image tagging is used.
+
+**GitHub secrets and variables used by CD:**
+
+| Name | Kind | Meaning |
+|---|---|---|
+| `EC2_HOST`, `EC2_SSH_KEY` | secret | SSH target and private key |
+| `CD_ADMIN_USERNAME`, `CD_ADMIN_PASSWORD` | secret | An `ADMIN` account used only by the deploy check. Credentials, not a token: access tokens expire after one hour |
+| `RUN_SMOKE` | variable | `true` runs the end-to-end smoke test after every deploy (creates one `smoke-*` user per run) |
+
+Create the CD admin once on the host (pick your own name and a long random password):
+
+```bash
+curl -sS -X POST localhost:8080/api/v1/auth/register -H 'Content-Type: application/json' \
+  -d '{"username": "cd-health", "password": "<long-random-password>"}'
+# Replace <POSTGRES_USER> and <POSTGRES_DB> with the values in .env
+docker compose exec postgres psql -U <POSTGRES_USER> -d <POSTGRES_DB> \
+  -c "update users set role = 'ADMIN' where username = 'cd-health'"
+```
+
+Then store the name and password as the `CD_ADMIN_USERNAME` and `CD_ADMIN_PASSWORD` secrets. For manual Compose commands on the host, run `export COMPOSE_FILE=compose.yaml:compose.prod.yaml` first, so they act on the same services as the deploy.
+
+### Production profile (`compose.prod.yaml`)
+
+Sized for **one t3.medium (2 vCPU, 4 GiB)**. The container memory limits add up to 2,400 MiB, which leaves about 1.6 GiB for the OS, Docker and the PostgreSQL page cache.
+
+| Service | Memory limit | JVM heap | Published | Other |
+|---|---|---|---|---|
+| `app` (`api,scheduler`) | 640 MiB | `-Xmx384m` | `127.0.0.1:8080` (behind Nginx), `127.0.0.1:8081` | SQL logging off, `-XX:+ExitOnOutOfMemoryError` |
+| `worker` x `WORKER_REPLICAS` (2) | 448 MiB each | `-Xmx256m` | none | same flags |
+| `postgres` | 384 MiB | | none (use `docker compose exec postgres psql`) | `shared_buffers=96MB`, `max_connections=60` |
+| `redis` | 128 MiB | | none | `maxmemory 64mb`, `noeviction` |
+| `prometheus` | 192 MiB | | none (Grafana reads it over the Compose network) | 7 days or 1 GB retention |
+| `grafana` | 192 MiB | | `127.0.0.1:3000` | `GRAFANA_ADMIN_PASSWORD` is required, sign-up and anonymous access off |
+
+Every service restarts unless stopped, and Docker keeps at most 3 x 10 MB of logs per container. Redis uses `noeviction` so that a full Redis refuses writes loudly instead of silently dropping queue entries.
+
+A t3.small (2 GiB) does not fit this profile: even with one worker the limits add up to 1,952 MiB. Lower `WORKER_REPLICAS` in `.env` only on an instance with room to spare.
+
+**Security group:** inbound `80/tcp` and `443/tcp` from anywhere (Nginx) and `22/tcp` from your own IP only. Nothing else; port 8080 is reached only by Nginx on the host. Grafana is reached through an SSH tunnel: `ssh -L 3000:127.0.0.1:3000 ec2-user@<host>`, then http://localhost:3000. Prometheus has no published port at all on the server; query it with `docker compose exec prometheus wget -qO- 'http://localhost:9090/api/v1/targets'`, or through Grafana's Explore view.
+
+**Checks after a deploy:**
+
+```bash
+bash scripts/smoke/e2e.sh https://cloudtask.dev   # register, diamond workflow, SUCCEEDED, one attempt per job, order
+bash scripts/smoke/port-scan.sh cloudtask.dev     # from your machine: only 22, 80 and 443 open
+ssh ec2-user@<host> sudo ss -tlnp               # on the host: everything except 22, 80 and 443 on 127.0.0.1 or absent
+```
+
+**HTTPS:** the public API is https://cloudtask.dev, served by Nginx, which forwards to the app on port 8080. The app runs with `server.forward-headers-strategy=native`, so Tomcat takes the client IP and the `https` scheme from `X-Forwarded-For` and `X-Forwarded-Proto`, but only from a private or loopback address. Nginx runs on the host under systemd and is set up by hand; the reference site file is `deploy/nginx/cloudtask.dev.conf` (forwarded headers, the `/ws` upgrade, HSTS, 1 MB body limit). In production the app listens on `127.0.0.1:8080` only, so Nginx cannot be bypassed. The certificate is renewed by `certbot-renew.timer`; check it with `systemctl list-timers | grep certbot`.
 
 ---
 
@@ -533,7 +587,7 @@ These are measurements of this setup, not capacity claims. They will be measured
 - **At-least-once delivery:** A job can run twice after a worker crash or lost lease. `http.webhook` receivers should deduplicate on `X-Request-Id`.
 - **Priority starvation:** Low-priority jobs can wait indefinitely while higher-priority jobs keep arriving.
 - **Workflows:** There is no list endpoint (`GET /workflows/{id}` only), no per-job delay inside a workflow, and no way to cancel or delete one job of a workflow on its own. A workflow job's payload is shown by `GET /jobs/{id}`, not by the workflow.
-- **Observability gaps:** No alert rules. Logs are plain text, not JSON. Gauges are cached for up to 5 s. The per-user rate limit is not a metric. Grafana keeps the password `admin` if `GRAFANA_ADMIN_PASSWORD` is not set (reachable on loopback only). The v1 dashboard is still imported by hand, and a restarted Grafana container keeps it, but a recreated one does not (no volume).
+- **Observability gaps:** No alert rules. Logs are plain text, not JSON. Gauges are cached for up to 5 s. The per-user rate limit is not a metric. Locally, Grafana keeps the password `admin` if `GRAFANA_ADMIN_PASSWORD` is not set (reachable on loopback only); the production profile refuses to start without it. The v1 dashboard is still imported by hand, and a restarted Grafana container keeps it, but a recreated one does not (no volume).
 - **Live dashboard:** Events can be lost or arrive out of order; the table is only exact right after a (re)connect. The JWT is checked when the socket connects, so an open socket keeps receiving events after the token expires. The page lists the newest 100 jobs.
 - **Recurring jobs:** No update endpoint (delete and create again), no pause, no list of past fires, and `schedule_fires` rows are only removed with their schedule. A schedule cannot set `delaySeconds`, `maxAttempts` or `timeoutSeconds` (defaults apply). A fire skipped because the owner is at the active-job limit is not retried. The scheduler polls every `cloudtask.scheduler.poll-interval` (1 s), so a job appears up to about a second after its fire time.
 - **No real email:** `tasks.daily-digest` uses `LoggingEmailSender`, which only logs that a message would be sent. Users have no email address field.
@@ -544,7 +598,7 @@ These are measurements of this setup, not capacity claims. They will be measured
 
 Planned work, **not implemented**:
 
-- [ ] **Hardening and deploy (F10):** Including Redis-backed rate limiting shared across replicas, and a rate limit on login.
+- [ ] **Shared rate limiting:** Redis-backed buckets shared across API replicas, and a rate limit on login.
 - [ ] **Docs and interview pack (F11).**
 
 ---

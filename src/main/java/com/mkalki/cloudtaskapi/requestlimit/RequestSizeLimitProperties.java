@@ -36,9 +36,13 @@ public record RequestSizeLimitProperties(List<Rule> rules) {
     static final Rule DEFAULT_WORKFLOW_SUBMIT_RULE =
             new Rule("POST", "/api/v1/workflows", DataSize.ofMegabytes(1));
 
+    /** A schedule holds one job template: the same size as one job submit. */
+    static final Rule DEFAULT_SCHEDULE_SUBMIT_RULE =
+            new Rule("POST", "/api/v1/schedules", DataSize.ofKilobytes(72));
+
     public RequestSizeLimitProperties {
         rules = (rules == null)
-                ? List.of(DEFAULT_JOB_SUBMIT_RULE, DEFAULT_WORKFLOW_SUBMIT_RULE)
+                ? List.of(DEFAULT_JOB_SUBMIT_RULE, DEFAULT_WORKFLOW_SUBMIT_RULE, DEFAULT_SCHEDULE_SUBMIT_RULE)
                 : List.copyOf(rules);
     }
 
